@@ -3,7 +3,7 @@
 LOCKS.md
 CLAUDE.md
 HANDOFF.md
-journal/
+/journal
 # --- end scaffold-project ---
 
 # Python
@@ -22,3 +22,7 @@ examples/*/generated/
 
 # the upstream esdm CLI for the lint gate (scripts/fetch-esdm.sh puts it here)
 /tools/
+
+# Private working notes, never published
+/research
+/handoff.md
