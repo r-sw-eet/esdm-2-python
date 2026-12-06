@@ -149,11 +149,11 @@ print("RESULT" + json.dumps({"listed": listed, "sent": sent,
 
 @pytest.mark.parametrize("adapter", BOTH)
 def test_a_process_instance_stored_with_halted_false_is_live_not_listed_dispatched_not_parked(tmp_path, adapter):
-    # catches a `halted: null` filter that passes over `false` (the command never sent) and a
-    # save that writes `false` back
+    # catches a `halted: null` filter that passes over `false` (the command never sent); the step
+    # applies and leaves `halted` to the halt and ops lanes, so the `false` it found stays
     out = _result(tmp_path, adapter, "library", _HALTED_FALSE)
     assert out == {"listed": [], "sent": ["library.fine.charge-fine"],
-                   "idle": {"position": 9, "parked": None, "halted": None}}
+                   "idle": {"position": 9, "parked": None, "halted": False}}
 
 
 # ---- R3-11: ops skip-instance on a timer halt drops that arming -------------------------------------

@@ -6,8 +6,12 @@ record that the store writes in a single atomic write (§5). Commands are sent a
 and leave the record's outbox once the target accepted or rejected them (§6).
 
 A definition is a dict emitted per process manager (see the generated `process_managers.py`);
-a store offers load(key), save(record), due(now), with_outbox(), with_parked() and the inbox
-of halted instances: park(key, event), parked(key), unpark(key, position).
+a store offers load(key), due(now), with_outbox(), with_parked(), the inbox of halted
+instances: park(key, event), parked(key), unpark(key, position), and one targeted write per lane,
+never a whole record: commit(record, commands, guard), strike(record), forgive(key, step) for the
+step lanes, sent(key, id), fail(key, id), halt(key, halted) for dispatch, mark_parked(key),
+unmark_parked(key) for the inbox, repair(key, pull, timers) for ops. save(record) is left to the
+boot migration of older records.
 """
 
 from __future__ import annotations
@@ -23,9 +27,11 @@ from typing import Callable
 
 from dataclasses import asdict, dataclass
 
-from .subscriptions import EventRef, HaltedProcess, halt_process
+from .subscriptions import STOP_SIGNALS, EventRef, HaltedProcess, error_text, halt_process
 
 DETERMINISTIC_ATTEMPTS = 3
+# rereads of an instance another worker moved while an event step ran, before the event fails transient
+COMMIT_RACES = 16
 
 log = logging.getLogger("process_managers")
 
@@ -139,6 +145,155 @@ class InstanceDoc:
 
 # fields a document holds only while they mean something
 _ABSENT_WHEN_NONE = ("failures", "stepFailures", "failingStep", "parked")
+
+# what a step commit writes; the outbox only grows by the step's commands, the rest belongs to other lanes
+STEP_FIELDS = ("state", "position", "retired", "retiredAt", "timers", "nextDue")
+STRIKE_FIELDS = ("stepFailures", "failingStep", "halted", "parked")
+# `halted: false` from an older release is live, like null or a missing field
+LIVE = {"halted": {"$in": [None, False]}}
+HALTED = {"halted": {"$nin": [None, False, ""]}}
+
+
+@dataclass(frozen=True)
+class CommitGuard:
+    """What a step commit lands on: an event step on an instance behind the event's position (or
+    a new one), a timer step on the position it was computed from with its timer still armed."""
+
+    kind: str  # "event" or "timer"
+    position: int
+    timer: str | None = None
+    arming: str | None = None
+
+
+def commit_update(record: dict, commands: list, guard: CommitGuard) -> tuple[dict, dict, bool]:
+    """The one guarded update of a step commit (filter, update, upsert): the step's own fields
+    set, its new commands appended to the outbox, nothing another lane owns written."""
+    doc = document(record)
+    if guard.kind == "event":
+        where = {"_id": doc["_id"], "$or": [{"position": {"$lt": guard.position}}, {"position": None}], **LIVE}
+    else:
+        # a record stored without a position (or a null one) reads as NO_POSITION
+        at = {"$in": [NO_POSITION, None]} if guard.position == NO_POSITION else guard.position
+        where = {"_id": doc["_id"], "position": at, f"timers.{guard.timer}.armingId": guard.arming, **LIVE}
+    update: dict = {"$set": {field: doc[field] for field in STEP_FIELDS}, "$setOnInsert": {"halted": None}}
+    if commands:
+        update["$push"] = {"outbox": {"$each": [dict(entry) for entry in commands]}}
+    else:
+        update["$setOnInsert"]["outbox"] = []
+    return where, update, guard.kind == "event"
+
+
+def committed(current: dict | None, record: dict, commands: list, guard: CommitGuard) -> dict | None:
+    """`commit_update` on a record held in memory: the stored record after the commit, None on a guard miss."""
+    if current is not None and current.get("halted"):
+        return None
+    position = NO_POSITION if current is None or current.get("position") is None else int(current["position"])
+    if guard.kind == "event":
+        if current is not None and position >= guard.position:
+            return None
+    elif (current is None or position != guard.position
+          or current["timers"].get(guard.timer, {}).get("armingId") != guard.arming):
+        return None
+    base = current if current is not None else {"_id": record["_id"], "outbox": [], "halted": None}
+    doc = document(record)
+    return {**base, **{field: doc[field] for field in STEP_FIELDS},
+            "outbox": [*base["outbox"], *(dict(entry) for entry in commands)]}
+
+
+def repair_update(key: str, pull: str | None = None, timers: dict | None = None) -> tuple[dict, dict]:
+    """`ops retry-instance` and `ops skip-instance` on a halted instance (filter, update): live
+    again with fresh counts, less the skipped outbox command or with the skipped arming dropped."""
+    update: dict = {"$set": {"halted": None}, "$unset": {"failures": "", "stepFailures": "", "failingStep": ""}}
+    if pull is not None:
+        update["$pull"] = {"outbox": {"id": pull}}
+    if timers is not None:
+        update["$set"] |= {"timers": timers, "nextDue": next_due_text({"timers": timers})}
+    return {"_id": key, **HALTED}, update
+
+
+def strike_update(record: dict) -> tuple[dict, dict]:
+    """The failure handler's write of a failed step (filter, update; upserted): its count, a halt
+    and the parking it brought; a first event's failure creates the instance as it was."""
+    doc = document(record)
+    fields = {field: doc[field] for field in STRIKE_FIELDS if doc.get(field)}
+    fresh = {field: value for field, value in doc.items() if field != "_id" and field not in fields}
+    return {"_id": doc["_id"]}, {"$set": fields, "$setOnInsert": fresh}
+
+
+class RecordWrites:
+    """The lanes' writes for a store whose `save` of a whole record cannot interleave with
+    another write (one in memory): each is a read and a write of only the fields it owns."""
+
+    def _read(self, key: str) -> dict | None:
+        return self.load(key)
+
+    def _write(self, record: dict) -> None:
+        self.save(record)
+
+    def _change(self, key: str, change) -> bool:
+        current = self._read(key)
+        changed = None if current is None else change(current)
+        if changed is not None:
+            self._write(changed)
+        return changed is not None
+
+    def commit(self, record: dict, commands: list, guard: CommitGuard) -> bool:
+        row = committed(self._read(record["_id"]), record, commands, guard)
+        if row is not None:
+            self._write(row)
+        return row is not None
+
+    def strike(self, record: dict) -> None:
+        current = self._read(record["_id"])
+        fields = strike_update(record)[1]["$set"]
+        self._write({**(current or record), **fields})
+
+    def forgive(self, key: str, step: str) -> None:
+        self._change(key, lambda row: _drop(row, "stepFailures", "failingStep") if row.get("failingStep") == step
+                     else None)
+
+    def sent(self, key: str, command_id: str) -> bool:
+        def pull(row: dict) -> dict | None:
+            if all(e["id"] != command_id for e in row["outbox"]):
+                return None
+            return _drop({**row, "outbox": [e for e in row["outbox"] if e["id"] != command_id]}, "failures")
+        return self._change(key, pull)
+
+    def fail(self, key: str, command_id: str) -> int | None:
+        counted: list = []
+
+        def count(row: dict) -> dict | None:
+            if row.get("halted") or all(e["id"] != command_id for e in row["outbox"]):
+                return None
+            counted.append((row.get("failures") or 0) + 1)
+            return {**row, "failures": counted[0]}
+        self._change(key, count)
+        return counted[0] if counted else None
+
+    def halt(self, key: str, halted: dict) -> bool:
+        return self._change(key, lambda row: None if row.get("halted") else {**row, "halted": halted})
+
+    def mark_parked(self, key: str) -> None:
+        self._change(key, lambda row: {**row, "parked": True})
+
+    def unmark_parked(self, key: str) -> None:
+        self._change(key, lambda row: _drop(row, "parked"))
+
+    def repair(self, key: str, pull: str | None = None, timers: dict | None = None) -> bool:
+        def repaired(row: dict) -> dict | None:
+            if not row.get("halted"):
+                return None
+            row = {**_drop(row, "failures", "stepFailures", "failingStep"), "halted": None}
+            if pull is not None:
+                row["outbox"] = [e for e in row["outbox"] if e["id"] != pull]
+            if timers is not None:
+                row |= {"timers": timers, "nextDue": next_due_text({"timers": timers})}
+            return row
+        return self._change(key, repaired)
+
+
+def _drop(row: dict, *fields: str) -> dict:
+    return {name: value for name, value in row.items() if name not in fields}
 
 
 def new_record(definition: Definition, key: str) -> dict:
@@ -264,7 +419,7 @@ def halted_entry(record: dict) -> dict | None:
 
 
 def _guarded(definition: Definition, store, record: dict, run, step: str, halted_on: dict,
-             trigger: dict | None = None) -> dict:
+             trigger: dict | None = None) -> Step:
     """0006 §8: a failing step counts on the instance under its own name (`failingStep`); a failure
     of another step starts again at one, and DETERMINISTIC_ATTEMPTS failures of one step halt the
     instance, never skip. The outbox count (`failures`) is not touched. The event it halted on
@@ -272,16 +427,14 @@ def _guarded(definition: Definition, store, record: dict, run, step: str, halted
     snapshot = {**record, "state": dict(record["state"]), "timers": dict(record["timers"]),
                 "outbox": [dict(e) for e in record["outbox"]]}
     try:
-        outcome = run(snapshot)
-        snapshot = outcome.record if isinstance(outcome, Step) else snapshot
-        snapshot.pop("stepFailures", None)
-        snapshot.pop("failingStep", None)
-        return snapshot
-    except Exception as error:  # a FEEL evaluation error or a bad state value
+        return run(snapshot)
+    except BaseException as error:  # whatever a step throws counts here; a stop is the lane's to judge
+        if isinstance(error, STOP_SIGNALS):
+            raise
         same = record.get("failingStep") == step
         record = {**record, "stepFailures": (record.get("stepFailures") or 0) + 1 if same else 1, "failingStep": step}
         if record["stepFailures"] >= DETERMINISTIC_ATTEMPTS:
-            halt_process(definition.name, record, f"{type(error).__name__}: {error}", record["stepFailures"],
+            halt_process(definition.name, record, error_text(error), record["stepFailures"],
                          event=halted_on)
             if trigger is not None:
                 store.park(record["_id"], _stored_item(trigger))
@@ -356,7 +509,14 @@ def park(store, record: dict, event: dict) -> None:
     store.park(record["_id"], _stored_item(event))
     if not record.get("parked"):
         record["parked"] = True
-        store.save(record)
+        store.mark_parked(record["_id"])
+
+
+class CommitRaced(Exception):
+    """Other workers moved the instance under COMMIT_RACES commits of one event: the event is fed
+    again, a race never counts toward a halt."""
+
+    transient = True
 
 
 def on_event(definition: Definition, store, event: dict) -> bool:
@@ -364,14 +524,21 @@ def on_event(definition: Definition, store, event: dict) -> bool:
     instance = key(definition, event)
     if instance is None:
         return True
-    record = store.load(instance)
-    if record is not None and (record.get("halted") or record.get("parked")):
-        park(store, record, event)
-        return True
-    return _apply(definition, store, instance, record, event)
+    for _ in range(COMMIT_RACES):
+        record = store.load(instance)
+        if record is not None and (record.get("halted") or record.get("parked")):
+            park(store, record, event)
+            return True
+        applied = _apply(definition, store, instance, record, event)
+        if applied is not None:
+            return applied
+    raise CommitRaced(f"process manager {definition.name}: instance {instance} moved under {COMMIT_RACES} "
+                      f"commits of event {event['position']}")
 
 
-def _apply(definition: Definition, store, instance: str, record: dict | None, event: dict) -> bool:
+def _apply(definition: Definition, store, instance: str, record: dict | None, event: dict) -> bool | None:
+    """Apply one event to the record as loaded: False when it must be fed again, None when another
+    worker changed the instance first, so the caller rereads it and applies the event again."""
     starts = event["name"] in definition.starts
     if record is None or record["retired"]:
         if not starts:
@@ -396,10 +563,14 @@ def _apply(definition: Definition, store, instance: str, record: dict | None, ev
 
     halted_on = {"id": _event_id(event), "type": event.get("type") or event["name"]}
     try:
-        store.save(_guarded(definition, store, record, run, "event:" + _event_id(event), halted_on, event))
+        done = _guarded(definition, store, record, run, "event:" + _event_id(event), halted_on, event)
     except _Retry as retry:  # a record the first event created is stored too: its halt shows
-        store.save(retry.record)
+        store.strike(retry.record)
         return bool(retry.record.get("halted"))
+    if not store.commit(done.record, done.commands, CommitGuard("event", position)):
+        return None
+    if record.get("stepFailures"):
+        store.forgive(instance, "event:" + _event_id(event))
     return True
 
 
@@ -411,17 +582,23 @@ def drain_inbox(definition: Definition, store, guard=None) -> bool:
         if record.get("halted") or record["outbox"]:
             continue
         with _guard_for(guard, record["_id"]):
-            while True:
+            races = 0
+            while races < COMMIT_RACES:
                 current = store.load(record["_id"])
                 if current is None or current.get("halted") or current["outbox"] or not current.get("parked"):
                     break
                 items = store.parked(current["_id"])
                 if not items:
-                    current.pop("parked", None)
-                    store.save(current)
+                    store.unmark_parked(current["_id"])
+                    if store.parked(current["_id"]):  # an event parked between the read and the unmark
+                        store.mark_parked(current["_id"])
                     break
                 item = _loaded_item(items[0])
-                if not _apply(definition, store, current["_id"], current, item):
+                applied = _apply(definition, store, current["_id"], current, item)
+                if applied is None:
+                    races += 1
+                    continue  # another worker changed the instance: read it again, the next tick past the cap
+                if not applied:
                     break  # failed, not yet halted: it waits first in the inbox
                 after = store.load(current["_id"])
                 if after is not None and after.get("halted"):
@@ -487,11 +664,15 @@ def _fire(definition: Definition, store, record: dict, now: dt.datetime) -> None
             return Step(snapshot, outcome.commands)
 
         try:
-            store.save(_guarded(definition, store, current, run, f"timer:{name}:{arming}",
-                                {"id": arming, "type": f"timer:{name}"}))
+            done = _guarded(definition, store, current, run, f"timer:{name}:{arming}",
+                            {"id": arming, "type": f"timer:{name}"})
         except _Retry as retry:
-            store.save(retry.record)
+            store.strike(retry.record)
             return  # the next tick tries the step again
+        if not store.commit(done.record, done.commands, CommitGuard("timer", current["position"], name, arming)):
+            return  # another lane advanced the instance: this stale view fires nothing more
+        if current.get("stepFailures"):
+            store.forgive(current["_id"], f"timer:{name}:{arming}")
         record = store.load(record["_id"]) or record
         if record.get("halted"):
             return
@@ -519,9 +700,9 @@ def dispatch(definition: Definition, store, send, guard=None, clock=time.monoton
     A failure `transient` names (a lost race, an unreachable store) is retried with backoff until
     it passes and counts nothing; any other counts in the instance's `failures`, and the
     DETERMINISTIC_ATTEMPTS-th halts the instance (0006 §8), whatever restarts happen in between.
-    `guard` (a lock, or key -> lock) is what the event and timer steps hold, so a step that lands
-    while a command is out is not overwritten. With `atomic` the guard is a transaction the send
-    joins: the command's events and its leaving the outbox commit together. With a `pool`,
+    A sent command leaves the outbox by its own write (`store.sent`), so a step that lands while it
+    is out keeps what it wrote. With `atomic` the guard (a lock, or key -> lock) is a transaction
+    the send joins: the command's events and its leaving the outbox commit together. With a `pool`,
     instances send side by side."""
     records = [r for r in store.with_outbox() if pending(r)]
     run = (definition, store, send, guard, clock, transient, atomic)
@@ -537,12 +718,14 @@ def _send_all(definition: Definition, store, send, guard, clock, transient, atom
             break  # this instance waits; its later commands keep their order
         try:
             outcome = _deliver(store, send, guard, record, entry, atomic)
-        except Exception as error:
+        except BaseException as error:  # whatever a send throws counts here; a stop is the lane's to judge
+            if isinstance(error, STOP_SIGNALS):
+                raise
             tries = _TRIES[entry["id"]] = _TRIES.get(entry["id"], 0) + 1
             wait = _backoff(tries)
             _WAIT[entry["id"]] = clock() + wait
             if transient is None or not transient(error):
-                failures = _strike(definition, store, guard, record, entry, error)
+                failures = _strike(definition, store, record, entry, error)
                 note = f"failure {failures}/{DETERMINISTIC_ATTEMPTS}"
                 if failures >= DETERMINISTIC_ATTEMPTS:
                     _WAIT.pop(entry["id"], None)
@@ -551,7 +734,7 @@ def _send_all(definition: Definition, store, send, guard, clock, transient, atom
             else:
                 note = "transient"
             print(f"process manager {definition.name}: {entry['command']} ({entry['id']}) "
-                  f"not sent yet, retry in {wait}s ({note}; {type(error).__name__}: {error})", flush=True)
+                  f"not sent yet, retry in {wait}s ({note}; {error_text(error)})", flush=True)
             break
         _WAIT.pop(entry["id"], None)
         _TRIES.pop(entry["id"], None)
@@ -564,52 +747,33 @@ def _send_all(definition: Definition, store, send, guard, clock, transient, atom
     return sent
 
 
-def _strike(definition: Definition, store, guard, record: dict, entry: dict, error: Exception) -> int:
+def _strike(definition: Definition, store, record: dict, entry: dict, error: BaseException) -> int:
     """Count a real failure of the head command with its own write; the DETERMINISTIC_ATTEMPTS-th
     halts the instance on it, and it and the commands behind it stay in the outbox, in order."""
-    reason = f"{entry['command']} ({entry['id']}) not sent: {type(error).__name__}: {error}"
-    with _guard_for(guard, record["_id"]):
-        current = store.load(record["_id"]) or record
-        if all(kept["id"] != entry["id"] for kept in current["outbox"]):
-            return 0  # it left the outbox meanwhile
-        current["failures"] = failures = (current.get("failures") or 0) + 1
-        if failures >= DETERMINISTIC_ATTEMPTS:
-            halt_process(definition.name, current, reason, failures,
-                         command={"id": entry["id"], "type": entry["command"]})
-        store.save(current)
+    reason = f"{entry['command']} ({entry['id']}) not sent: {error_text(error)}"
+    failures = store.fail(record["_id"], entry["id"])
+    if failures is None:
+        return 0  # it left the outbox meanwhile, or the instance halted
+    if failures >= DETERMINISTIC_ATTEMPTS:
+        halting = {"_id": record["_id"]}
+        halt_process(definition.name, halting, reason, failures, command={"id": entry["id"], "type": entry["command"]})
+        store.halt(record["_id"], halting["halted"])
     return failures
-
-
-def _without(record: dict, entry: dict) -> dict:
-    """The record once `entry` left its outbox: only the success of the head command clears its count."""
-    record["outbox"] = [e for e in record["outbox"] if e["id"] != entry["id"]]
-    record.pop("failures", None)
-    return record
 
 
 def _deliver(store, send, guard, record: dict, entry: dict, atomic: bool) -> str | None:
     """Send one command and take it out of the outbox; None when it had left the outbox."""
     if not atomic:
         outcome = send(entry)
-        with _guard_for(guard, record["_id"]):
-            current = store.load(record["_id"]) or record
-            if any(e["id"] == entry["id"] for e in current["outbox"]):
-                store.save(_without(current, entry))
+        store.sent(record["_id"], entry["id"])  # only the success of the head command clears its count
         return outcome
     with _guard_for(guard, record["_id"]):
         current = store.load(record["_id"])
         if current is None or all(e["id"] != entry["id"] for e in current["outbox"]):
             return None
         outcome = send(entry)
-        store.save(_without(current, entry))
+        store.sent(record["_id"], entry["id"])
     return outcome
-
-
-def _repaired(record: dict) -> dict:
-    record["halted"] = None
-    for field in ("failures", "stepFailures", "failingStep"):
-        record.pop(field, None)
-    return record
 
 
 def retry_instance(store, instance: str) -> dict | None:
@@ -619,7 +783,7 @@ def retry_instance(store, instance: str) -> dict | None:
     halted = None if record is None else halted_entry(record)
     if halted is None:
         return None
-    store.save(_repaired(record))
+    store.repair(instance)
     return halted
 
 
@@ -631,19 +795,20 @@ def skip_instance(store, instance: str, command_id: str) -> dict | None:
     if halted is None:
         return None
     command, event = halted.get("command"), halted.get("event")
+    pull = timers = None
     if command is not None and str(command["id"]) == str(command_id):
-        record["outbox"] = [e for e in record["outbox"] if e["id"] != command_id]
+        pull = str(command["id"])
     elif event is not None and str(event["id"]) == str(command_id):
         timer = str(event.get("type") or "")
         if timer.startswith("timer:"):  # left armed, the same firing would fire and halt again
             name = timer[len("timer:"):]
             if record["timers"].get(name, {}).get("armingId") == str(command_id):
-                record["timers"] = {k: v for k, v in record["timers"].items() if k != name}
+                timers = {k: v for k, v in record["timers"].items() if k != name}
         elif str(command_id).isdigit():
             store.unpark(instance, int(command_id))
     else:
         return None
-    store.save(_repaired(record))
+    store.repair(instance, pull, timers)
     return halted
 
 

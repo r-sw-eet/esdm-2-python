@@ -76,7 +76,7 @@ def test_the_worker_uses_more_than_one_process_by_default(adapter, monkeypatch):
     assert '"worker", f"--part={i}", f"--parts={parts}"' in worker and "os._exit(1)" in worker
 
 
-class _Store:
+class _Store(pm.RecordWrites):
     def __init__(self, n: int) -> None:
         now = dt.datetime.now(dt.timezone.utc)
         self.records = {f"k{i}": {"_id": f"k{i}", "retired": False, "retiredAt": None, "position": 0, "state": {},

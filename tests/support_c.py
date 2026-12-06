@@ -17,7 +17,7 @@ def _halt_of(record: dict):
     return reader(record) if reader else (record.get("halted") or None)
 
 
-class MemStore:
+class MemStore(pm_engine.RecordWrites):
     """`InstanceStore` in memory: a save writes one row with its `pending`, `next_due` and
     `halted` fields, the inbox keeps one item per (instance, position)."""
 

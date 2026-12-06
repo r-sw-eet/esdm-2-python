@@ -34,7 +34,10 @@ equivalent event-sourced app out**, in a different stack.
 | rust      | Rust                                                                     | [esdm-2-rust](https://github.com/r-sw-eet/esdm-2-rust)          |
 | opencqrs  | Java / Spring + [spec repo](https://github.com/r-sw-eet/esdm-extensions) | [esdm-2-opencqrs](https://github.com/r-sw-eet/esdm-2-opencqrs) |
 
-Version: v0.2.0 (the wave 3 family release: merged library example, one numbers contract, all contract checks green)
+Version: v0.3.0 (the wave 3 family release: merged library example, one numbers contract, all contract checks green;
+the version lives in `src/esdm2python/__init__.py` and is stamped into every app's `modules.json`)
+
+Implements blueprint 0.3 ([esdm-extensions/blueprint](https://github.com/r-sw-eet/esdm-extensions/blob/main/blueprint/BLUEPRINT.md)).
 
 Conformance benchmark: esdm-bench.
 

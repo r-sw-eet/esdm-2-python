@@ -741,6 +741,7 @@ def _unbeat() -> None:
 
 def _end() -> None:
     """Stop beating at once and end the process: compose restarts the worker."""
+    rule.STOPPING.set()
     _unbeat()
     os._exit(1)
 

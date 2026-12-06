@@ -14,9 +14,13 @@ resume a halted subscription.
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
+import errno
+import http.client
 import logging
 import socket
+import ssl
 import threading
 import time
 from dataclasses import asdict, dataclass
@@ -36,7 +40,10 @@ DEGRADED_AFTER_MS = 300_000
 HALTED_LIST_CAP = 100
 # the event type a feed read failure is shown and counted on, with the cursor as its id
 READ_AFTER = "read-after"
-
+# what stops a thread from outside: the app's own shutdown when STOPPING is set, a stray one otherwise
+STOP_SIGNALS = (KeyboardInterrupt, SystemExit, asyncio.CancelledError)
+# set by the worker as it shuts down: a stop signal then ends a lane instead of failing its event
+STOPPING = threading.Event()
 
 
 class Kind(StrEnum):
@@ -130,6 +137,13 @@ _MONGO_CONFIGURATION = frozenset({13, 18, 68, 85, 86})
 _MONGO_TRANSIENT_CODES = frozenset({6, 7, 89, 91, 189, 9001, 10107, 11600, 11602, 13435, 13436})
 _MONGO_RETRY_LABELS = ("RetryableWriteError", "TransientTransactionError", "ResetPool", "PoolRequstedRetry")
 
+# errno values of a connection refused, reset, aborted, closed or broken: the transport failed, not the answer
+_TRANSPORT_ERRNOS = frozenset(getattr(errno, name) for name in (
+    "ECONNREFUSED", "ECONNRESET", "ECONNABORTED", "EPIPE", "ENOTCONN", "ESHUTDOWN", "ETIMEDOUT",
+    "EHOSTUNREACH", "EHOSTDOWN", "ENETUNREACH", "ENETDOWN", "ENETRESET") if hasattr(errno, name))
+# the most links of a cause chain any read of an error walks
+CHAIN_LINKS = 32
+
 log = logging.getLogger("subscriptions")
 
 # the event store port (`shared.store`, with `classify` and `configuration`), registered by the app
@@ -152,13 +166,37 @@ def _chain(error: BaseException):
     """The error and what it was raised from; an error that only happened while another was
     handled says nothing about the store."""
     seen: set[int] = set()
-    while error is not None and id(error) not in seen:
+    while error is not None and id(error) not in seen and len(seen) < CHAIN_LINKS:
         seen.add(id(error))
         yield error
         error = error.__cause__
 
 
+def stop_signal(error: BaseException) -> bool:
+    """The app's own shutdown, the one thing a lane lets pass instead of counting it on its event."""
+    return isinstance(error, STOP_SIGNALS) and STOPPING.is_set()
+
+
+def transport(error: BaseException) -> Kind | None:
+    """By what failed: a connection refused, reset, closed by the peer or broken, or a body that
+    ended early, is an outage (TRANSIENT); a TLS failure counts (FATAL); None for anything else."""
+    if isinstance(error, (ssl.SSLZeroReturnError, ssl.SSLEOFError)):
+        return TRANSIENT  # the peer closed the connection under TLS
+    if isinstance(error, ssl.SSLError) or isinstance(getattr(error, "os_error", None), ssl.SSLError):
+        return FATAL
+    if isinstance(error, (ConnectionError, TimeoutError, asyncio.IncompleteReadError, http.client.IncompleteRead)):
+        return TRANSIENT
+    if isinstance(error, OSError) and error.errno in _TRANSPORT_ERRNOS:
+        return TRANSIENT
+    return None
+
+
 def _link(error: BaseException) -> str | None:
+    if isinstance(error, STOP_SIGNALS):  # an interrupt that is not the shutdown: the next attempt gets past it
+        return TRANSIENT
+    found = transport(error)
+    if found is not None:
+        return found
     if error_code(error) in TRANSIENT_CODES or getattr(error, "transient", False) is True:
         return TRANSIENT
     for store in STORES:
@@ -188,11 +226,25 @@ def _mongo_transient(error: BaseException) -> bool:
 def classify(error: BaseException) -> Kind:
     """TRANSIENT (a later attempt gets past it), REFUSAL (the domain said no: final, the
     reaction is done) or FATAL (anything else: an attempt). The cause chain is walked first."""
-    for link in _chain(error):
-        found = _link(link)
-        if found is not None:
-            return found
+    try:
+        for link in _chain(error):
+            found = _link(link)
+            if found is not None:
+                return found
+    except Exception:  # an error that cannot be inspected is an attempt like any other
+        return FATAL
     return FATAL
+
+
+UNREADABLE_ERROR = "unreadable error"
+
+
+def error_text(error: BaseException) -> str:
+    """`Type: text`, or the fixed UNREADABLE_ERROR when reading the error throws."""
+    try:
+        return f"{type(error).__name__}: {error}"
+    except Exception:
+        return UNREADABLE_ERROR
 
 
 def configuration(error: BaseException) -> bool:
@@ -225,10 +277,13 @@ def describe(error: BaseException) -> str:
     """The error and every cause under it, so a wrapper never hides whether it was a lost race
     or a refused command."""
     parts, seen = [], set()
-    while error is not None and id(error) not in seen:
+    while error is not None and id(error) not in seen and len(seen) < CHAIN_LINKS:
         seen.add(id(error))
-        code = getattr(error, "sqlstate", None) or getattr(error, "code", None)
-        text = f"{type(error).__name__}{' ' + code if isinstance(code, str) and code else ''}: {error}"
+        try:
+            code = getattr(error, "sqlstate", None) or getattr(error, "code", None)
+            text = f"{type(error).__name__}{' ' + code if isinstance(code, str) and code else ''}: {error}"
+        except Exception:
+            text = UNREADABLE_ERROR
         if not any(text in part for part in parts):
             parts.append(text)
         error = error.__cause__ or (None if error.__suppress_context__ else error.__context__)
@@ -407,7 +462,9 @@ class Registry:
                     if attempt or shown:
                         self.passed(sid, event, clear=final)
                     return True
-                except Exception as failure:
+                except BaseException as failure:  # whatever a handler throws is an attempt of its event
+                    if stop_signal(failure):
+                        raise
                     error = failure
             attempt += 1
             if not self.failed(sid, event, error, attempt, counted):

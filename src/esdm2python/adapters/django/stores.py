@@ -1255,8 +1255,16 @@ def classify(error: BaseException) -> str | None:
     state = error.sqlstate
     if state is not None:
         return "transient" if (state.startswith("08") and state != "08P01") or state in _TRANSIENT else "fatal"
+    if _tls(error):
+        return "fatal"
     # no SQLSTATE: the connection failed or broke (a DNS blip after boot shows degraded after 5 minutes)
     return "transient" if isinstance(error, psycopg.OperationalError) else "fatal"
+
+
+def _tls(error: psycopg.Error) -> bool:
+    """A TLS failure libpq reports as text only (a broken TLS connection is "SSL SYSCALL error")."""
+    text = str(error)
+    return "SSL error" in text or "certificate" in text or "server does not support SSL" in text
 
 
 # FATAL answers a later connection gets past: the server starts, stops or is full

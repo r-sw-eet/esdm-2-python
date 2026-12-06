@@ -193,3 +193,38 @@ def test_an_older_halt_reads_in_the_new_shape():
     entry = pm_engine.halted_entry(record)
     assert entry["command"] == {"id": "c1", "type": "charge-fine"} and entry["error"] == "boom"
     assert pm_engine.halted_entry({"halted": None}) is None
+
+
+class _Crash(BaseException):
+    """No Exception: what an Error is in Java or a panic in Rust."""
+
+
+def test_r6_6_a_send_that_throws_a_base_exception_counts_on_the_instance_and_halts_it():
+    # catches a dispatch that counts only Exception: the crash escaped to the worker, uncounted
+    store, clock = _store("charge-fine", "hold-copy"), Clock()
+    sent: list[str] = []
+
+    def send(entry):
+        sent.append(entry["command"])
+        raise _Crash("segfault in the driver")
+
+    for _ in range(5):
+        _round(store, send, clock)
+    assert sent == ["charge-fine"] * 3
+    halted = store.record("L1")["halted"]
+    assert halted["error"] == "charge-fine (L1:charge-fine) not sent: _Crash: segfault in the driver"
+    assert [e["command"] for e in store.record("L1")["outbox"]] == ["charge-fine", "hold-copy"]
+
+
+@pytest.mark.parametrize("signal", [KeyboardInterrupt, SystemExit])
+def test_r6_6_a_stop_signal_in_a_send_passes_to_the_lane_uncounted(signal):
+    # catches a dispatch that counts a stop on the instance: the lane decides (shutdown or a stray stop)
+    store, clock = _store("charge-fine"), Clock()
+
+    def send(entry):
+        raise signal()
+
+    with pytest.raises(signal):
+        _round(store, send, clock)
+    row = store.record("L1")
+    assert not row["halted"] and "failures" not in row["outbox"][0] and not row.get("failures")

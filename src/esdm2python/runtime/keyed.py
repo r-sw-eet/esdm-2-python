@@ -9,11 +9,14 @@ starts, and a restart after a fix delivers the handled events after it again (at
 
 from __future__ import annotations
 
+import functools
 import threading
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+
+from .subscriptions import error_text, stop_signal
 
 IN_FLIGHT = 16
 WINDOW = 1024  # taken-in events behind an unfinished one at most: bounds what a crash hands over again
@@ -38,7 +41,7 @@ def apply(items: list, handle, pool: ThreadPoolExecutor, in_flight: int = IN_FLI
                     return
                 stream = queue.popleft()
             for position, item in stream:
-                if not handle(item):
+                if not _handled(functools.partial(handle, item)):
                     with guard:
                         stop.append(position)
                     break
@@ -46,6 +49,17 @@ def apply(items: list, handle, pool: ThreadPoolExecutor, in_flight: int = IN_FLI
     for future in [pool.submit(worker) for _ in range(min(in_flight, len(queue)))]:
         future.result()
     return min(stop) if stop else None
+
+
+def _handled(handle) -> bool:
+    """The handle runs the failure rule; anything past it closes the event as halted, only the
+    app's own shutdown ends the lane."""
+    try:
+        return bool(handle())
+    except BaseException as error:
+        if stop_signal(error):
+            raise
+        return False
 
 
 def reached(positions: list[int], stop: int | None, end: int) -> int | None:
@@ -175,12 +189,7 @@ class Runner:
                 entry, handle = stream[0]
                 # an older event of another lane still runs: it does not pass the halted one
                 skip = self.halted and entry.position > self.halted_at
-            ok = False
-            if not skip:
-                try:
-                    ok = handle()
-                except Exception:  # the handle runs the failure rule; anything past it halts
-                    ok = False
+            ok = False if skip else _handled(handle)
             with self.cv:
                 stream.popleft()
                 self.open -= 1
@@ -228,7 +237,7 @@ class Runner:
                     self.saved = target
                     self.last_save = time.monotonic()
         except Exception as error:  # the next handled event saves it
-            print(f"keyed subscription: cursor not saved ({type(error).__name__}: {error})", flush=True)
+            print(f"keyed subscription: cursor not saved ({error_text(error)})", flush=True)
         finally:
             with self.cv:
                 self.saving = False

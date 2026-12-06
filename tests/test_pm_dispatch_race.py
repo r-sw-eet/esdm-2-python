@@ -1,5 +1,6 @@
 """A process-manager step that lands while dispatch has a command out (0006 §6). The worker
-steps instances on its feed threads and dispatches on the engine's tick thread."""
+steps instances on its feed threads and dispatches on the engine's tick thread; a sent command
+leaves the outbox by its own write, never a save of the record dispatch read (blueprint R5-1)."""
 
 from __future__ import annotations
 
@@ -11,8 +12,9 @@ from esdm2python.runtime import process_manager as engine
 KEY = "L2"
 
 
-class RacingStore:
-    """Dispatch's own load (after `send`) lets the observer run before dispatch saves."""
+class RacingStore(engine.RecordWrites):
+    """Dispatch's first touch of the store after `send` lets the observer run: a load hands out
+    the row as it was before, `sent` pulls the command in one write like the document store."""
 
     def __init__(self, step) -> None:
         self.rows = {KEY: {"_id": KEY, "state": {}, "timers": {}, "retired": False,
@@ -20,14 +22,26 @@ class RacingStore:
         self.step = step
         self.raced = False
 
-    def load(self, key):
-        row = copy.deepcopy(self.rows.get(key))
+    def _race(self) -> None:
         if not self.raced:
             self.raced = True
             self.observer = threading.Thread(target=self.step, args=(self,))
             self.observer.start()
-            self.observer.join(timeout=0.3)  # without the guard the step finishes here
+            self.observer.join(timeout=0.3)  # unless a held guard blocks it, the step finishes here
+
+    def load(self, key):
+        row = copy.deepcopy(self.rows.get(key))
+        self._race()
         return row
+
+    def sent(self, key, command_id) -> bool:
+        self._race()
+        row = self.rows[key]
+        kept = [e for e in row["outbox"] if e["id"] != command_id]
+        pulled = len(kept) < len(row["outbox"])
+        row["outbox"] = kept
+        row.pop("failures", None)
+        return pulled
 
     def save(self, record) -> None:
         self.rows[record["_id"]] = copy.deepcopy(record)
@@ -56,9 +70,11 @@ def _run(guarded: bool) -> dict:
     return store.rows[KEY]
 
 
-def test_an_unguarded_dispatch_overwrites_a_step_that_lands_meanwhile():
-    # catches a harness that never interleaves: unguarded, the armed timer is lost
-    assert _run(guarded=False)["timers"] == {}
+def test_an_unguarded_dispatch_keeps_a_step_that_lands_meanwhile():
+    # catches dispatch saving the record it loaded after the send: the timer armed meanwhile is lost
+    row = _run(guarded=False)
+    assert "overdue" in row["timers"]
+    assert row["outbox"] == []
 
 
 def test_the_guarded_dispatch_keeps_the_step_and_clears_the_outbox():
@@ -84,5 +100,5 @@ def test_a_keyed_guard_locks_per_instance():
 
     store = RacingStore(lambda store: None)
     store.raced = True
-    engine.dispatch({"name": "loan-watch"}, store, lambda entry: "accepted", guard=Recorder)
+    engine.dispatch({"name": "loan-watch"}, store, lambda entry: "accepted", guard=Recorder, atomic=True)
     assert taken == [KEY]

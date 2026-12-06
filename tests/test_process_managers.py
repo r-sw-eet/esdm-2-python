@@ -13,6 +13,7 @@ from esdm2python import process_managers as p0006
 from esdm2python.adapters.django.adapter import DjangoEventSourcingAdapter
 from esdm2python.adapters.django import DjangoEventSourcingDbAdapter
 from esdm2python.model import create_model, load_directory
+from esdm2python.runtime import process_manager as pm_engine
 from support import definitions_of
 from support_a import InProcess, MemoryStore, write_files
 
@@ -22,7 +23,7 @@ EXAMPLE = Path(__file__).resolve().parent.parent / "examples" / "trials" / "mode
 NOW = dt.datetime(2026, 1, 31, 12, tzinfo=dt.timezone.utc)
 
 
-class Store:
+class Store(pm_engine.RecordWrites):
     def __init__(self):
         self.rows = {}
 

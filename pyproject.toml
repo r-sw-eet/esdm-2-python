@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "esdm2python"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Python codegen: an ESDM/BPMN model in, a runnable Django app out (PostgreSQL or EventSourcingDB + MongoDB)."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -17,6 +17,9 @@ dev = ["pytest>=8.0"]
 
 [project.scripts]
 esdm2python = "esdm2python.cli:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "esdm2python.__version__" }
 
 [tool.setuptools.packages.find]
 where = ["src"]

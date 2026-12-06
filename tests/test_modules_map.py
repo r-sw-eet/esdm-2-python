@@ -26,3 +26,16 @@ def test_modules_json_passes_the_structure_check(tmp_path, adapter, example):
                           "--model", str(EXAMPLES / example / "model"), str(app)],
                          capture_output=True, text=True, timeout=120)
     assert run.returncode == 0, run.stdout[-4000:] + run.stderr[-2000:]
+
+
+@pytest.mark.parametrize("adapter", ADAPTERS)
+def test_r6_5_modules_json_names_generator_and_blueprint_versions(adapter):
+    import json
+
+    import esdm2python
+    from esdm2python.adapters.django.modules import BLUEPRINT
+
+    document = json.loads(files(adapter, "todo")["modules.json"])
+    assert list(document)[1:4] == ["generator", "generatorVersion", "blueprint"]
+    assert document["generatorVersion"] == esdm2python.__version__ == "0.3.0"
+    assert document["blueprint"] == BLUEPRINT == "0.3.0"

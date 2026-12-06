@@ -880,6 +880,7 @@ import uuid
 import zlib
 from concurrent.futures import ThreadPoolExecutor
 
+from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
 
 from shared import feed, keyed, pm_engine, reaction
@@ -940,13 +941,12 @@ def collection(manager: str) -> str:
     return "pm_" + manager.replace("-", "_")
 
 
-# `halted: false` is a live instance, like null or a missing field
-LIVE = {"halted": {"$in": [None, False]}}
+LIVE = pm_engine.LIVE
 
 
 class InstanceStore:
-    \"\"\"One process manager's instances (1001 M11): each save is one document write, so a step is
-    atomic; the inbox of a halted instance is its own collection.\"\"\"
+    \"\"\"One process manager's instances (1001 M11): every lane writes only its own fields with one
+    update, never the whole document; the inbox of a halted instance is its own collection.\"\"\"
 
     def __init__(self, manager: str) -> None:
         self.manager = manager
@@ -995,10 +995,56 @@ class InstanceStore:
         return pm_engine.stored(self.rows.find_one({"_id": key}))
 
     def save(self, record: dict) -> None:
+        \"\"\"A whole document: for seeding and the migration of older records, never a lane's write.\"\"\"
         doc = pm_engine.document(record)
         self.rows.replace_one({"_id": doc["_id"]}, doc, upsert=True)
         if doc["nextDue"] is not None:
             WOKEN.set()
+
+    def commit(self, record: dict, commands: list, guard) -> bool:
+        \"\"\"A step's one guarded update; False when another worker advanced the instance first.\"\"\"
+        where, update, upsert = pm_engine.commit_update(record, commands, guard)
+        try:
+            result = self.rows.update_one(where, update, upsert=upsert)
+        except DuplicateKeyError:  # the guarded upsert met the row another worker moved past this event
+            return False
+        if result.matched_count == 0 and result.upserted_id is None:
+            return False
+        if update["$set"]["nextDue"] is not None:
+            WOKEN.set()
+        return True
+
+    def strike(self, record: dict) -> None:
+        where, update = pm_engine.strike_update(record)
+        self.rows.update_one(where, update, upsert=True)
+
+    def forgive(self, key: str, step: str) -> None:
+        self.rows.update_one({"_id": key, "failingStep": step}, {"$unset": {"stepFailures": "", "failingStep": ""}})
+
+    def sent(self, key: str, command_id: str) -> bool:
+        return self.rows.update_one({"_id": key, "outbox.id": command_id},
+                                    {"$pull": {"outbox": {"id": command_id}}, "$unset": {"failures": ""}}).modified_count > 0
+
+    def fail(self, key: str, command_id: str) -> int | None:
+        row = self.rows.find_one_and_update({"_id": key, "outbox.id": command_id, **LIVE}, {"$inc": {"failures": 1}},
+                                            projection={"failures": 1}, return_document=ReturnDocument.AFTER)
+        return None if row is None else int(row["failures"])
+
+    def halt(self, key: str, halted: dict) -> bool:
+        return self.rows.update_one({"_id": key, **LIVE}, {"$set": {"halted": halted}}).modified_count > 0
+
+    def mark_parked(self, key: str) -> None:
+        self.rows.update_one({"_id": key}, {"$set": {"parked": True}})
+
+    def unmark_parked(self, key: str) -> None:
+        self.rows.update_one({"_id": key}, {"$unset": {"parked": ""}})
+
+    def repair(self, key: str, pull: str | None = None, timers: dict | None = None) -> bool:
+        where, update = pm_engine.repair_update(key, pull, timers)
+        done = self.rows.update_one(where, update).modified_count > 0
+        if done and timers is not None and update["$set"]["nextDue"] is not None:
+            WOKEN.set()
+        return done
 
     def earliest_due(self) -> dt.datetime | None:
         row = self.rows.find_one({"nextDue": {"$ne": None}}, {"nextDue": 1}, sort=[("nextDue", 1)])

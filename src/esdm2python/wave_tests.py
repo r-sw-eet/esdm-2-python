@@ -154,7 +154,7 @@ def process_managers(model: Model) -> str | None:
         "NOW = dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc)",
         "",
         "",
-        "class Store:",
+        "class Store(pm_engine.RecordWrites):",
         "    def __init__(self):",
         "        self.rows = {}",
         "",

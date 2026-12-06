@@ -28,7 +28,7 @@ def definition():
     return definitions_of(model)[0]
 
 
-def _failing(definition, times: int, on: tuple[str, str] = ("on_event", "subscribed")):
+def _failing(definition, times: int, on: tuple[str, str] = ("on_event", "subscribed"), error=TypeError):
     """The definition with one step that raises its first `times` runs."""
     import dataclasses
 
@@ -39,7 +39,7 @@ def _failing(definition, times: int, on: tuple[str, str] = ("on_event", "subscri
     def outcome(state, event, now=None, today=None):
         runs.append(1)
         if len(runs) <= times:
-            raise TypeError("unsupported operand")
+            raise error("unsupported operand")
         return "subscribed"
 
     failing = dataclasses.replace(reaction, set={**(reaction.set or {}), "outcome": outcome})
@@ -116,3 +116,31 @@ def test_a_command_success_clears_its_count_and_a_failed_command_counts_on_the_i
     assert store.record("A")["failures"] == 1
     engine.dispatch(definition, store, send, clock=clock)
     assert "failures" not in store.record("A") and store.record("A")["outbox"] == []
+
+
+class Crash(BaseException):
+    """No Exception: what an Error is in Java or a panic in Rust."""
+
+
+def test_r6_4_a_step_that_throws_a_base_exception_counts_on_the_instance_and_halts_it(definition):
+    # catches a step guard that counts only Exception: the crash left the step uncounted on the
+    # instance and was counted on the subscription instead, unlike the other generators
+    store = MemStore()
+    _started(definition, store, "A")
+    failing = _failing(definition, times=3, error=Crash)
+    for attempt in (1, 2):
+        assert engine.on_event(failing, store, _event(3, "subscribed", "A")) is False
+        record = store.record("A")
+        assert (record["stepFailures"], record["failingStep"], record["halted"]) == (attempt, "event:3", None)
+    assert engine.on_event(failing, store, _event(3, "subscribed", "A")) is True
+    assert store.record("A")["halted"]["error"].startswith("Crash:")
+
+
+@pytest.mark.parametrize("signal", [KeyboardInterrupt, SystemExit])
+def test_r6_4_a_stop_signal_in_a_step_passes_to_the_lane_uncounted(definition, signal):
+    # catches a step guard that counts a stop on the instance: the lane decides (shutdown or a stray, transient stop)
+    store = MemStore()
+    _started(definition, store, "A")
+    with pytest.raises(signal):
+        engine.on_event(_failing(definition, times=1, error=signal), store, _event(3, "subscribed", "A"))
+    assert "stepFailures" not in store.record("A")

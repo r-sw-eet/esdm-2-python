@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 
+from ... import __version__
 from ... import boundaries as b0007
 from ... import external as x0010
 from ... import process_managers as p0006
@@ -14,6 +15,7 @@ from ...model import Model
 from ...names import snake
 
 FORMAT = "esdm-extensions.io/modules/v1"
+BLUEPRINT = "0.3.0"
 
 # neutral function names per fixed module, with the concern that makes them required (1001 5.2)
 FUNCTIONS: dict[str, dict[str, str]] = {
@@ -121,6 +123,8 @@ def document(adapter, model: Model) -> str:
     return json.dumps({
         "format": FORMAT,
         "generator": "esdm-2-python",
+        "generatorVersion": __version__,
+        "blueprint": BLUEPRINT,
         "target": adapter.store["slug"],
         "language": "python",
         "eventStore": adapter.store["module_store"],

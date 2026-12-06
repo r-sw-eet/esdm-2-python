@@ -1,7 +1,8 @@
 """A process-manager step that lands while dispatch has a command out, against the real instance
-store (MongoDB) of an emitted app. Unguarded, dispatch saves the instance from a copy loaded
-before the step committed and overwrites it (a lost timer, outbox entry or position); the worker
-guards every step, firing and dispatch with the instance's lock. Needs ESDM2PYTHON_TEST_PG and
+store (MongoDB) of an emitted app. Dispatch takes a sent command out of the outbox with its own
+write and never saves the instance from a copy it loaded (blueprint R5-1), so a step that lands
+meanwhile is kept with or without the instance's lock; the worker still passes the lock to every
+engine round. Needs ESDM2PYTHON_TEST_PG and
 ESDM2PYTHON_TEST_MONGO (see tests/support.py)."""
 
 from __future__ import annotations
@@ -41,17 +42,26 @@ def race(key, guard):
 
     def racing_load(k):
         row = load(k)
-        if not raced:  # dispatch's own load, after the command went out: the step lands now
+        if not raced:  # a load by dispatch after the command went out: the step lands before it writes
             raced.append(threading.Thread(target=step))
             raced[0].start()
             raced[0].join(0.3)
         return row
 
+    def send(entry):
+        sent.append(entry["id"])
+        return "accepted"
+
+    sent = []
     store.load = racing_load
-    pm_engine.dispatch(definition, store, lambda entry: "accepted", guard=guard)
-    raced[0].join()
+    pm_engine.dispatch(definition, store, send, guard=guard)
+    loads = len(raced)
+    if not raced:  # dispatch read nothing to race with: the step lands after the send
+        step()
+    else:
+        raced[0].join()
     store.load = load
-    return store.load(key)
+    return {**store.load(key), "loads": loads, "sent": sent}
 
 
 old, new = race("old", None), race("new", lock)
@@ -62,8 +72,8 @@ for name in ("fire_due", "dispatch", "drain_inbox"):
         return False
     setattr(pm_engine, name, spy)
 workers.tick()
-print(json.dumps({"old": [bool(old["timers"]), old["outbox"]], "new": [bool(new["timers"]), new["outbox"]],
-                  "tick": calls}))
+print(json.dumps({"old": [bool(old["timers"]), old["outbox"], old["loads"], old["sent"]],
+                  "new": [bool(new["timers"]), new["outbox"], new["loads"], new["sent"]], "tick": calls}))
 '''
 
 
@@ -72,14 +82,14 @@ def result(tmp_path_factory) -> dict:
     return run_app_driver(tmp_path_factory.mktemp("pmrace"), DjangoEventSourcingAdapter, DRIVER)
 
 
-def test_the_unguarded_dispatch_loses_the_step_that_landed_meanwhile(result):
-    # catches a harness that never interleaves: the unguarded dispatch overwrites the armed timer
-    assert result["old"] == [False, []]
+def test_the_unguarded_dispatch_keeps_the_step_and_clears_the_outbox(result):
+    # catches a dispatch that loads the instance after the send and saves that copy over the step
+    assert result["old"] == [True, [], 0, ["c1"]]
 
 
 def test_the_guarded_dispatch_keeps_the_step_and_clears_the_outbox(result):
     # catches a dispatch that saves the instance from a copy loaded before the step committed
-    assert result["new"] == [True, []]
+    assert result["new"] == [True, [], 0, ["c1"]]
 
 
 def test_the_worker_tick_runs_every_engine_round_under_the_instance_lock(result):
