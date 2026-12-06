@@ -31,7 +31,7 @@ equivalent event-sourced app out**, in a different stack.
 | symfony   | PHP / Symfony 7                                                          | [esdm-2-symfony](https://github.com/r-sw-eet/esdm-2-symfony)   |
 | nimbus    | TypeScript / NestJS                                                      | [esdm-2-nimbus](https://github.com/r-sw-eet/esdm-2-nimbus)     |
 | python    | Python / Django                                                          | [esdm-2-python](https://github.com/r-sw-eet/esdm-2-python)     |
-| rust      | Rust                                                                     | esdm-2-rust                                                    |
+| rust      | Rust                                                                     | [esdm-2-rust](https://github.com/r-sw-eet/esdm-2-rust)          |
 | opencqrs  | Java / Spring + [spec repo](https://github.com/r-sw-eet/esdm-extensions) | [esdm-2-opencqrs](https://github.com/r-sw-eet/esdm-2-opencqrs) |
 
 Version: v0.2.0 (the wave 3 family release: merged library example, one numbers contract, all contract checks green)
