@@ -19,3 +19,6 @@ venv/
 examples/*/generated/
 
 .c4work/
+
+# the upstream esdm CLI for the lint gate (scripts/fetch-esdm.sh puts it here)
+/tools/

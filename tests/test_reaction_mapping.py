@@ -2,13 +2,14 @@
 must actually take effect when it differs - the first check alone would also pass if the
 annotation were silently ignored."""
 
+import ast
 import re
 from pathlib import Path
 
 import pytest
 
 from esdm2python.adapters.django.adapter import DjangoEventSourcingAdapter
-from esdm2python.adapters.django_esdb.adapter import DjangoEventSourcingDbAdapter
+from esdm2python.adapters.django import DjangoEventSourcingDbAdapter
 from esdm2python.model import create_model, load_directory
 
 MODEL_DIR = Path(__file__).resolve().parent.parent / "examples" / "manufacturing" / "model"
@@ -62,3 +63,26 @@ def test_the_example_model_still_carries_the_reaction_this_test_rewrites():
     model = create_model(load_directory(MODEL_DIR))
 
     assert [p.name for p in model.policies] == ["draft-quote-on-request"]
+
+
+@pytest.mark.parametrize("adapter_cls", ADAPTERS)
+def test_a_mapped_target_identity_loads_that_aggregate(adapter_cls):
+    # Catches block-on-fee (`{ id: readerId }` onto block-reader) dispatched with the fine's id
+    # first and readerId as an extra argument: a TypeError, so the reader is never blocked.
+    library = Path(__file__).resolve().parent.parent / "examples" / "library" / "model"
+    files = adapter_cls().generate(create_model(load_directory(library)), {"appName": "library"}).files()
+    text = next(body for path, body in files.items() if path in ("shared/reactions.py", "policies.py"))
+    call = next(line.strip() for line in text.splitlines() if "block_reader(" in line and "unblock" not in line)
+    assert len(ast.parse(call).body[0].value.args) == 2, call
+    assert "originator_id" not in call and 'data.get("id"' not in call, call
+    assert "reader_id" in call or "readerId" in call, call
+
+
+def test_the_worker_runs_the_policies_its_commands_start():
+    # Catches a postgres worker that charges a fine but leaves block-on-fee to the next HTTP
+    # command: the reader stayed active while nobody wrote.
+    library = Path(__file__).resolve().parent.parent / "examples" / "library" / "model"
+    files = DjangoEventSourcingAdapter().generate(create_model(load_directory(library)), {"appName": "library"}).files()
+    # policies are worker subscriptions now, beside the process managers that send commands
+    worker = files["shared/management/commands/worker.py"]
+    assert 'feed.Subscription("policy_block_on_fee_1"' in worker and "*workers.SUBSCRIPTIONS" in worker

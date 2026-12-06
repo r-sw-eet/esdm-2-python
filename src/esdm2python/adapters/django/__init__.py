@@ -1,5 +1,5 @@
 from __future__ import annotations
 
-from .adapter import DjangoEventSourcingAdapter
+from .adapter import DjangoAppAdapter, DjangoEventSourcingAdapter, DjangoEventSourcingDbAdapter
 
-__all__ = ["DjangoEventSourcingAdapter"]
+__all__ = ["DjangoAppAdapter", "DjangoEventSourcingAdapter", "DjangoEventSourcingDbAdapter"]

@@ -40,11 +40,11 @@ def parse(source: str) -> dict[str, dict]:
     return entries
 
 
-def validate(mapping: dict[str, dict], allowed_fields: set[str]) -> list[str]:
-    """Binding errors for every value expression, prefixed with the key they came from."""
+def validate(mapping: dict[str, dict], allowed_fields: set[str], field_types: dict[str, str] | None = None) -> list[str]:
+    """Binding and type errors for every value expression, prefixed with the key they came from."""
     errors: list[str] = []
     for key, value in mapping.items():
-        errors.extend(f"{key}: {error}" for error in validate_feel(value, allowed_fields))
+        errors.extend(f"{key}: {error}" for error in validate_feel(value, allowed_fields, field_types))
     return errors
 
 

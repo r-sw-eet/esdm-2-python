@@ -1,8 +1,9 @@
 """Command-line entry point: `generate` and `targets`.
 
 `generate <app-dir>` reads `<app-dir>/esdmgen.yaml` (keys: target, model, out,
-options), loads the ESDM model, runs the FEEL gate, and writes the chosen
-adapter's output to `<out>/<slug>/`. Mirrors the sibling generators' CLI.
+options; `options.server` or `--server` picks the web server), loads the ESDM model,
+runs the FEEL gate, and writes the chosen adapter's output to `<out>/<slug>/`. Mirrors
+the sibling generators' CLI.
 """
 
 from __future__ import annotations
@@ -19,6 +20,12 @@ from .mapping import parse as parse_mapping
 from .mapping import validate as validate_mapping
 from .model import Model, create_model, load_directory
 from .project import AdapterRegistry
+from . import boundaries as b0007
+from . import external as x0010
+from . import process_managers as p0006
+from . import queries as q0008
+from . import lint as esdm_lint
+from . import servers, statemachine_lint
 
 
 def _load_config(app_dir: Path) -> dict:
@@ -67,7 +74,7 @@ def _validate_reaction_mappings(model: Model) -> list[str]:
                 )
         errors.extend(
             f"{policy.name}: {error}"
-            for error in validate_mapping(mapping, {f.name for f in event.data})
+            for error in validate_mapping(mapping, {f.name for f in event.data}, {f.name: f.json_type for f in event.data})
         )
 
     return errors
@@ -95,6 +102,31 @@ def _validate_feel(model: Model) -> list[str]:
     return errors
 
 
+def _lint(model_dir: Path, strict: bool) -> bool:
+    """`esdm lint` as a gate before generation: an invalid model never reaches the adapter."""
+    if esdm_lint.binary() is None:
+        print("Cannot validate the model: esdm (not found on PATH, ESDM_BIN, or tools/esdm)", file=sys.stderr)
+        return False
+    print(f"\nLinting model in {model_dir}\n")
+    try:
+        result = esdm_lint.lint(model_dir)
+    except RuntimeError as error:
+        print(str(error), file=sys.stderr)
+        return False
+    for finding in result.findings:
+        where = f" ({finding.location()})" if finding.location() else ""
+        print(f"  {'error' if finding.is_error() else 'warning'} {finding.message}{where} [{finding.rule_id}]")
+    if result.errors():
+        print("Model is not valid ESDM - aborting before generation.", file=sys.stderr)
+        return False
+    if strict and result.warnings():
+        print("Lint warnings present and --strict is set - aborting.", file=sys.stderr)
+        return False
+    if not result.findings:
+        print("Model passes esdm lint cleanly.")
+    return True
+
+
 def _generate(args: argparse.Namespace) -> int:
     app_dir = Path(args.app_dir)
     config = _load_config(app_dir)
@@ -105,9 +137,25 @@ def _generate(args: argparse.Namespace) -> int:
     out_dir = Path(args.out) if args.out else app_dir / config.get("out", "generated")
 
     adapter = registry.get(target)
+    strict = bool(getattr(args, "strict", False) or (config.get("lint") or {}).get("strict", False))
+
+    # --skip-lint skips only the external esdm lint; the generator's own gates below always run
+    if not getattr(args, "skip_lint", False) and not _lint(model_dir, strict):
+        return 1
 
     documents = load_directory(model_dir)
     model = create_model(documents)
+    wiring = Path(args.wiring) if getattr(args, "wiring", None) else x0010.wiring_dir(model_dir)
+    model.outbound, model.inbound, wiring_errors = x0010.load_wiring(wiring)
+
+    machine_errors, machine_warnings = statemachine_lint.validate(model, strict)
+    for warning in machine_warnings:
+        print(f"warning: {warning}", file=sys.stderr)
+    if machine_errors:
+        print("Aggregate state machine errors (proposal 0001):", file=sys.stderr)
+        for error in machine_errors:
+            print(f"  - {error}", file=sys.stderr)
+        return 1
 
     feel_errors = _validate_feel(model)
     if feel_errors:
@@ -123,10 +171,32 @@ def _generate(args: argparse.Namespace) -> int:
             print(f"  - {error}", file=sys.stderr)
         return 1
 
+    gates = [
+        ("Query errors (proposals 0008/0009)", q0008.validate(model)),
+        ("Consistency boundary errors (proposal 0007)", b0007.validate(model)),
+        ("Process manager errors (proposal 0006)", p0006.validate(model)),
+        ("External system errors (proposal 0010)", wiring_errors + x0010.validate(model)),
+    ]
+    for title, errors in gates:
+        if errors:
+            print(f"{title}:", file=sys.stderr)
+            for error in errors:
+                print(f"  - {error}", file=sys.stderr)
+            return 1
+    for warning in b0007.warnings(model) + p0006.warnings(model) + x0010.warnings(model):
+        print(f"warning: {warning}", file=sys.stderr)
+
     options = dict(config.get("options") or {})
     authoring = sorted(app_dir.glob("authoring/*.bpmn"))
     if authoring:
         options["bpmnSource"] = authoring[0].read_text()
+    if getattr(args, "server", None):
+        options["server"] = args.server
+    try:
+        servers.choose(options)
+    except ValueError as error:
+        print(f"Option error: {error}", file=sys.stderr)
+        return 1
 
     project = adapter.generate(model, options)
     destination = out_dir / adapter.slug()
@@ -158,6 +228,12 @@ def main(argv: list[str] | None = None) -> int:
     gen.add_argument("-t", "--target", help="adapter target id")
     gen.add_argument("-m", "--model", help="model subdirectory (default: model)")
     gen.add_argument("-o", "--out", help="output directory (default: <app-dir>/generated)")
+    gen.add_argument("--strict", action="store_true", help="treat model lint warnings as errors")
+    gen.add_argument("--skip-lint", action="store_true",
+                     help="skip the external esdm lint (the generator's own gates still run)")
+    gen.add_argument("-w", "--wiring", help="external-systems wiring directory (default: next to the model)")
+    gen.add_argument("--server", choices=servers.SERVERS,
+                     help=f"production web server of the emitted app (default: {servers.DEFAULT})")
     gen.set_defaults(func=_generate)
 
     tgt = sub.add_parser("targets", help="list registered adapter targets")

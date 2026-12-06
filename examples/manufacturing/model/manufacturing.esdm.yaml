@@ -355,11 +355,12 @@ schema:
     customerName: { type: string, default: "" }
     product: { type: string, default: "" }
     quantity: { type: integer, default: 0 }
+    tags: { type: array, items: { type: string }, default: [] }
     amount: { type: number, default: 0 }
     currency: { type: string, default: EUR }
     status: { type: string }
     validUntil: { type: string, default: "" }
-  required: [id, requestId, customerName, product, quantity, amount, currency, status, validUntil]
+  required: [id, requestId, customerName, product, quantity, tags, amount, currency, status, validUntil]
 projections:
   - boundedContext: quoting
     aggregate: quote

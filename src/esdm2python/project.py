@@ -61,8 +61,7 @@ class AdapterRegistry:
 
     @staticmethod
     def with_defaults() -> "AdapterRegistry":
-        from .adapters.django import DjangoEventSourcingAdapter
-        from .adapters.django_esdb import DjangoEventSourcingDbAdapter
+        from .adapters.django import DjangoEventSourcingAdapter, DjangoEventSourcingDbAdapter
 
         return (
             AdapterRegistry()

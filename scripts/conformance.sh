@@ -29,15 +29,9 @@ for app in examples/*/; do
     fi
     echo "ok: $name ($target, $count files)"
 
-    # Run the emitted write-side GWT tests. The esdb target's tests are pure
-    # stdlib; the postgres target's need `eventsourcing`, so skip those (with a
-    # note) when it is not importable, so the gate still runs dep-free.
+    # Run the emitted write-side GWT tests: pure deciders, no store on either target.
     ini="$(find "$out" -name pytest.ini | head -1)"
     [ -n "$ini" ] && [ -d "$(dirname "$ini")/tests" ] || continue
-    if [ "$target" = "django-eventsourcing-postgres" ] && ! "$PYTHON" -c "import eventsourcing" 2>/dev/null; then
-      echo "  skip-tests: $name ($target) - 'eventsourcing' not installed"
-      continue
-    fi
     if ( cd "$(dirname "$ini")" && "$PYTHON" -m pytest tests -q >/dev/null 2>&1 ); then
       echo "  tests: $name ($target) passed"
     else

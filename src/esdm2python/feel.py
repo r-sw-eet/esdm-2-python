@@ -10,7 +10,7 @@ Python boolean expression. Precedence: or < and < comparison < primary.
 from __future__ import annotations
 
 import re
-from typing import Any, Callable
+from typing import Callable
 
 _TOKEN = re.compile(
     r"""(?P<ws>\s+)
@@ -19,7 +19,7 @@ _TOKEN = re.compile(
       | (?P<range>\.\.)
       | (?P<dot>\.)
       | (?P<op><=|>=|!=|=|<|>|[-+*/])
-      | (?P<punc>[()\[\],])
+      | (?P<punc>[()\[\],{}:])
       | (?P<name>[A-Za-z_][A-Za-z0-9_]*)
     """,
     re.VERBOSE,
@@ -28,6 +28,9 @@ _TOKEN = re.compile(
 _KEYWORDS = {"and", "or", "not", "in", "between", "if", "then", "else", "every", "some", "satisfies", "true", "false", "null", "today", "now"}
 _FUNCTIONS = {"date", "duration", "contains", "count", "sum"}
 _COMPARISONS = {"=", "!=", "<", "<=", ">", ">="}
+_NEGATED = {"=": "!=", "!=": "="}
+_IDENTITY = {"==": "is", "!=": "is not"}
+_SINGLETONS = {"null", "bool"}
 
 
 def _range(value: dict, low: dict, high: dict) -> dict:
@@ -167,18 +170,24 @@ class _Parser:
     def _postfix(self) -> dict:
         """`a.b` binds tighter than any operator."""
         node = self._primary()
-        while self._peek() == ("dot", "."):
-            self._next()
+        while self._peek() in (("dot", "."), ("punc", "[")):
+            if self._next()[1] == "[":
+                # a list filter (0007): `events[type = "removed"]`
+                condition = self._or()
+                self._expect("]")
+                node = {"t": "filter", "target": node, "cond": condition}
+                continue
             _, prop = self._next()
             node = {"t": "path", "target": node, "property": prop}
         return node
 
     def _two_word_function(self, kind: str, value: str) -> str | None:
         """The function name if this token (plus maybe the next) starts a supported call."""
-        if kind == "name" and value in ("starts", "ends"):
+        if kind == "name" and value in ("starts", "ends", "list"):
+            second = "contains" if value == "list" else "with"
             following = self.tokens[self.i : self.i + 2]
-            if len(following) == 2 and following[0][1].lower() == "with" and following[1][1] == "(":
-                return f"{value} with"
+            if len(following) == 2 and following[0][1].lower() == second and following[1][1] == "(":
+                return f"{value} {second}"
         if value in _FUNCTIONS and self._peek() == ("punc", "("):
             return value
         return None
@@ -193,6 +202,26 @@ class _Parser:
                 args.append(self._or())
         self._expect(")")
         return args
+
+    def _context(self) -> dict:
+        """A FEEL context literal `{ key: expr, "kebab-key": expr }` (0005, 0006)."""
+        entries: list[tuple[str, dict]] = []
+        while self._peek() != ("punc", "}"):
+            kind, key = self._next()
+            if kind == "str":
+                key = key[1:-1]
+            elif kind not in ("name", "kw"):
+                raise FeelError(f"a context key must be a name or a string, got {key!r}")
+            if any(existing == key for existing, _ in entries):
+                raise FeelError(f'context assigns "{key}" twice')
+            self._expect(":")
+            entries.append((key, self._or()))
+            if self._peek() == ("punc", ","):
+                self._next()
+            elif self._peek() != ("punc", "}"):
+                raise FeelError(f"expected ',' or '}}' in a context, got {self._peek()[1]!r}")
+        self._expect("}")
+        return {"t": "ctx", "entries": entries}
 
     def _membership(self, node: dict) -> dict:
         """`x in [a, b]` stays a membership test; `x in [1..10]` desugars to a range."""
@@ -224,6 +253,8 @@ class _Parser:
             node = self._or()
             self._expect(")")
             return node
+        if (kind, value) == ("punc", "{"):
+            return self._context()
         if (kind, value) == ("kw", "not"):
             self._expect("(")
             node = self._or()
@@ -281,6 +312,12 @@ def identifiers(node: dict) -> list[str]:
             walk(n["target"])
         elif t == "quant":
             walk(n["collection"])
+        elif t == "filter":
+            # names inside the condition may be the item's own entries
+            walk(n["target"])
+        elif t == "ctx":
+            for _, value in n["entries"]:
+                walk(value)
         elif t == "in":
             walk(n["e"])
             for item in n["list"]:
@@ -291,23 +328,41 @@ def identifiers(node: dict) -> list[str]:
 
 
 _ARITY = {"today": 0, "now": 0, "date": 1, "duration": 1, "starts with": 2, "ends with": 2,
-          "contains": 2, "count": 1, "sum": 1}
+          "contains": 2, "count": 1, "sum": 1, "list contains": 2}
+
+
+def _children(node: dict):
+    """Every FEEL node directly under `node`, whatever its kind (contexts and filters too)."""
+    for value in node.values():
+        if isinstance(value, dict) and "t" in value:
+            yield value
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                if isinstance(item, dict) and "t" in item:
+                    yield item
+                elif isinstance(item, (list, tuple)):  # a context's (name, value) entries
+                    yield from (v for v in item if isinstance(v, dict) and "t" in v)
 
 
 def _calls(node: dict, errors: list[str]) -> None:
-    t = node.get("t")
-    if t == "call":
+    if node.get("t") == "call":
         arity = _ARITY.get(node["fn"])
         if arity is None:
             errors.append(f'unknown function "{node["fn"]}"')
         elif arity != len(node.get("args", [])):
             plural = "" if arity == 1 else "s"
             errors.append(f'{node["fn"]} takes {arity} argument{plural}, got {len(node.get("args", []))}')
-    for key in ("l", "r", "e", "c", "a", "b"):
-        if isinstance(node.get(key), dict):
-            _calls(node[key], errors)
-    for item in node.get("list", []) + node.get("args", []):
-        _calls(item, errors)
+    for child in _children(node):
+        _calls(child, errors)
+
+
+def type_errors(node: dict, field_types: dict[str, str] | None = None) -> list[str]:
+    """The 0002 gates that need no binder: known functions and their arity, arithmetic on declared
+    types (keys `name` or `root.name`), division by a literal zero. Every FEEL site runs them."""
+    errors: list[str] = []
+    _arithmetic(node, field_types or {}, errors)
+    _calls(node, errors)
+    return errors
 
 
 def _quantified(node: dict, allowed: set[str], errors: list[str]) -> None:
@@ -351,26 +406,20 @@ def _arithmetic(node: dict, types: dict[str, str], errors: list[str]) -> None:
     elif t in {"or", "and"}:
         _arithmetic(node["l"], types, errors)
         _arithmetic(node["r"], types, errors)
-    elif t in {"not", "neg"}:
-        _arithmetic(node["e"], types, errors)
-    elif t == "call":
-        for argument in node.get("args", []):
-            _arithmetic(argument, types, errors)
-    elif t == "cond":
-        _arithmetic(node["c"], types, errors)
-        _arithmetic(node["a"], types, errors)
-        _arithmetic(node["b"], types, errors)
-    elif t == "in":
-        _arithmetic(node["e"], types, errors)
-        for item in node["list"]:
-            _arithmetic(item, types, errors)
+    else:
+        for child in _children(node):
+            _arithmetic(child, types, errors)
 
 
 def _operand(node: dict, types: dict[str, str], errors: list[str]) -> None:
+    name = None
     if node.get("t") == "id":
-        declared = types.get(node["name"])
-        if declared in {"string", "boolean"}:
-            errors.append(f'arithmetic on the {declared} field "{node["name"]}"')
+        name = node["name"]
+    elif node.get("t") == "path" and node["target"].get("t") == "id":
+        name = f'{node["target"]["name"]}.{node["property"]}'
+    declared = types.get(name) if name else None
+    if declared in {"string", "boolean"}:
+        errors.append(f'arithmetic on the {declared} field "{name}"')
     if node.get("t") in {"str", "bool"}:
         errors.append("arithmetic on a " + ("string" if node["t"] == "str" else "boolean") + " literal")
 
@@ -387,47 +436,75 @@ def duration_days(node: dict) -> int:
 
 
 def compile_to_python(node: dict, id_to_py: Callable[[str], str]) -> tuple[str, bool, bool]:
-    """Compile a FEEL AST to a Python boolean expression over aggregate state."""
+    """Compile a FEEL AST to a Python expression; `id_to_py` maps a free name to its source."""
     uses = {"today": False, "now": False}
+    depth = [0]
 
-    def emit(n: dict, local: str | None = None) -> str:
+    def emit(n: dict, scope: dict, negated: bool = False) -> str:
         t = n["t"]
         if t == "or":
-            return f"({emit(n['l'], local)} or {emit(n['r'], local)})"
+            return f"({emit(n['l'], scope)} or {emit(n['r'], scope)})"
         if t == "and":
-            return f"({emit(n['l'], local)} and {emit(n['r'], local)})"
+            return f"({emit(n['l'], scope)} and {emit(n['r'], scope)})"
         if t == "not":
-            return f"(not ({emit(n['e'], local)}))"
+            inner = n["e"]
+            if inner["t"] == "bin" and inner["op"] in _NEGATED:
+                return emit({**inner, "op": _NEGATED[inner["op"]]}, scope)
+            if inner["t"] == "in":
+                items = ", ".join(emit(item, scope) for item in inner["list"])
+                return f"({emit(inner['e'], scope)} not in [{items}])"
+            if inner["t"] == "call" and inner["fn"] in ("contains", "list contains"):
+                return emit(inner, scope, negated=True)
+            return f"(not ({emit(inner, scope)}))"
         if t == "bin":
             # `validUntil + duration("P14D")` is a date shift, not a sum.
             if n["op"] in ("+", "-") and n["r"].get("fn") == "duration":
                 sign = "" if n["op"] == "+" else "-"
                 days = f"{sign}{duration_days(n['r']['args'][0])}"
                 return (
-                    f"(__import__('datetime').date.fromisoformat({emit(n['l'], local)})"
+                    f"(__import__('datetime').date.fromisoformat({emit(n['l'], scope)})"
                     f" + __import__('datetime').timedelta(days={days})).isoformat()"
                 )
             # FEEL yields null on a zero divisor and null in a predicate is false; nan carries
             # that, since every comparison against nan is False - and it avoids ZeroDivisionError.
             if n["op"] == "/":
-                return f"(float('nan') if ({emit(n['r'], local)}) == 0 else {emit(n['l'], local)} / {emit(n['r'], local)})"
+                return f"(float('nan') if ({emit(n['r'], scope)}) == 0 else {emit(n['l'], scope)} / {emit(n['r'], scope)})"
             op = "==" if n["op"] == "=" else n["op"]
-            return f"({emit(n['l'], local)} {op} {emit(n['r'], local)})"
+            if op in _IDENTITY and (n["l"]["t"] in _SINGLETONS or n["r"]["t"] in _SINGLETONS):
+                # null equals only null and a number is never true: identity is the FEEL meaning
+                op = _IDENTITY[op]
+            return f"({emit(n['l'], scope)} {op} {emit(n['r'], scope)})"
         if t == "in":
-            items = ", ".join(emit(item, local) for item in n["list"])
-            return f"({emit(n['e'], local)} in [{items}])"
+            items = ", ".join(emit(item, scope) for item in n["list"])
+            return f"({emit(n['e'], scope)} in [{items}])"
         if t == "path":
             # an object-typed field arrives as a dict, so a property is a lookup
-            return f"({emit(n['target'], local)} or {{}}).get({n['property']!r})"
+            return f"({emit(n['target'], scope)} or {{}}).get({n['property']!r})"
         if t == "quant":
-            collection = emit(n["collection"], local)
-            predicate = emit(n["predicate"], n["variable"])
+            collection = emit(n["collection"], scope)
+            predicate = emit(n["predicate"], {**scope, n["variable"]: n["variable"]})
             builtin = "all" if n["every"] else "any"
             return f"{builtin}({predicate} for {n['variable']} in ({collection} or []))"
+        if t == "filter":
+            depth[0] += 1
+            item = f"_item{depth[0]}"
+            # FEEL puts the item's own entries in scope inside the brackets, shadowing outer names
+            inner = {**scope, "item": item, "__item__": item}
+            condition = emit(n["cond"], inner)
+            depth[0] -= 1
+            return f"[{item} for {item} in ({emit(n['target'], scope)} or []) if {condition}]"
+        if t == "ctx":
+            entries = ", ".join(f"{key!r}: {emit(value, scope)}" for key, value in n["entries"])
+            return "{" + entries + "}"
         if t == "id":
-            if n["name"] == local:
-                return local
-            return id_to_py(n["name"])
+            name = n["name"]
+            if name in scope:
+                return scope[name]
+            item = scope.get("__item__")
+            outer = id_to_py(name)
+            if item is not None:
+                return f"({item}.get({name!r}) if isinstance({item}, dict) and {name!r} in {item} else {outer})"
+            return outer
         if t == "str":
             return repr(n["v"])
         if t == "num":
@@ -437,14 +514,14 @@ def compile_to_python(node: dict, id_to_py: Callable[[str], str]) -> tuple[str, 
         if t == "null":
             return "None"
         if t == "neg":
-            return f"-({emit(n['e'], local)})"
+            return f"-({emit(n['e'], scope)})"
         if t == "cond":
-            return f"(({emit(n['a'], local)}) if ({emit(n['c'], local)}) else ({emit(n['b'], local)}))"
+            return f"(({emit(n['a'], scope)}) if ({emit(n['c'], scope)}) else ({emit(n['b'], scope)}))"
         if t == "call":
             if n["fn"] in ("today", "now"):
                 uses[n["fn"]] = True
                 return n["fn"]
-            args = [emit(a, local) for a in n["args"]]
+            args = [emit(a, scope) for a in n["args"]]
             if n["fn"] == "date":
                 # an ISO-8601 date is already this family's wire form, so date() only normalises it
                 return f"__import__('datetime').date.fromisoformat({args[0]}).isoformat()"
@@ -458,8 +535,11 @@ def compile_to_python(node: dict, id_to_py: Callable[[str], str]) -> tuple[str, 
                 return f"str({args[0]}).startswith(str({args[1]}))"
             if n["fn"] == "ends with":
                 return f"str({args[0]}).endswith(str({args[1]}))"
-            return f"str({args[1]}) in str({args[0]})"
+            member = "not in" if negated else "in"
+            if n["fn"] == "list contains":
+                return f"({args[1]} {member} ({args[0]} or []))"
+            return f"(str({args[1]}) {member} str({args[0]}))"
         raise FeelError(f"cannot compile node {n!r}")
 
-    expr = emit(node)
+    expr = emit(node, {})
     return expr, uses["today"], uses["now"]

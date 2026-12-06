@@ -1,100 +1,106 @@
+"""The emitted app of both targets: its file set, and its write side, policies and read keys
+run in process over an in-memory event store. Each test names the wrong implementation it
+catches."""
+
+from __future__ import annotations
+
+import ast
+import datetime as dt
+import inspect
 import json
-from pathlib import Path
+import subprocess
+import sys
 
 import pytest
 
-from esdm2python.adapters.django import DjangoEventSourcingAdapter
-from esdm2python.model import create_model, load_directory
+from esdm2python.adapters.django import DjangoEventSourcingAdapter, DjangoEventSourcingDbAdapter
+from esdm2python.model import create_model
+from support import ADAPTERS, EXAMPLES, files as example_files
+from support_a import InProcess, MemoryStore, _metering_documents, write_files
 
-MODEL_DIR = Path(__file__).resolve().parent.parent / "examples" / "todo" / "model"
+_CORE = "schema.esdm.io/core/v1"
+_SCOPE = {"domain": "metering", "boundedContext": "billing", "aggregate": "usage"}
+
+both = pytest.mark.parametrize("adapter", ADAPTERS)
 
 
-@pytest.fixture(scope="module")
-def files() -> dict[str, str]:
-    model = create_model(load_directory(MODEL_DIR))
-    return DjangoEventSourcingAdapter().generate(model, {}).files()
+def _id_and(field: str, kind: str = "string") -> dict:
+    return {"type": "object", "properties": {"id": {"type": "string"}, field: {"type": kind}},
+            "required": ["id", field]}
 
 
-def test_expected_file_set(files):
+def _event(module, type_: str, data: dict, position: int = 1):
+    return module.StoreEvent(str(position), position, type_, "/x", data, dt.datetime.now(dt.timezone.utc))
+
+
+@pytest.fixture(params=ADAPTERS, ids=["python", "python-esdb"])
+def todo(tmp_path, request):
+    store = MemoryStore()
+    root = write_files(tmp_path / "app", example_files(request.param, "todo"))
+    with InProcess(root, store) as app:
+        yield app, store
+
+
+@pytest.fixture(params=ADAPTERS, ids=["python", "python-esdb"])
+def metering(tmp_path, request):
+    store = MemoryStore()
+    files = request.param().generate(create_model(_metering_documents()), {}).files()
+    with InProcess(write_files(tmp_path / "app", files), store) as app:
+        yield app, store
+
+
+# --- the file set -------------------------------------------------------------------------
+
+
+@both
+def test_expected_file_set(adapter):
+    # catches a target that still emits the removed ORM read side, its migrations or the old loops
+    files = example_files(adapter, "todo")
     for path in [
         "config/settings.py", "config/urls.py", "config/wsgi.py",
-        "tasks/domain.py", "tasks/application.py", "tasks/projections.py",
-        "tasks/models.py", "tasks/finders.py", "tasks/views.py", "tasks/urls.py",
-        "tasks/migrations/0001_initial.py",
-        "shared/errors.py", "shared/cors.py", "shared/runtime.py",
-        "shared/management/commands/eventstore_hashchain.py",
-        "shared/management/commands/eventstore_verify.py",
-        "dev/views.py", "dev/urls.py", "dev/catalog.json",
-        "tests/test_task_lifecycle.py",
-        "manage.py", "Dockerfile", "compose.yaml", "requirements.txt",
+        "tasks/aggregates/task.py", "tasks/domain.py", "tasks/application.py", "tasks/projections.py",
+        "tasks/finders.py", "tasks/views.py", "tasks/urls.py",
+        "shared/errors.py", "shared/cors.py", "shared/runtime.py", "shared/events.py", "shared/store.py",
+        "shared/write.py", "shared/mongo.py", "shared/cursor.py", "shared/feed.py", "shared/app.py",
+        "shared/health.py", "shared/subscriptions.py", "shared/reaction.py",
+        "shared/management/commands/boot.py", "shared/management/commands/worker.py",
+        "shared/management/commands/ops.py",
+        "dev/views.py", "dev/urls.py", "dev/catalog.json", "tests/test_task_lifecycle.py",
+        "manage.py", "Dockerfile", "compose.yaml", "requirements.txt", "Makefile", "start.sh", "ops",
+        "modules.json",
     ]:
         assert path in files, f"missing {path}"
+    for gone in ["tasks/models.py", "tasks/migrations/0001_initial.py", "shared/engine.py", "shared/esdb.py",
+                 "shared/reactions.py", "shared/management/commands/observe.py",
+                 "shared/management/commands/eventstore_hashchain.py"]:
+        assert gone not in files
+    verify = "shared/management/commands/eventstore_verify.py"
+    assert (verify in files) == (adapter is DjangoEventSourcingAdapter)
 
 
-def test_hash_chain_commands(files):
-    install = files["shared/management/commands/eventstore_hashchain.py"]
-    assert "CREATE EXTENSION IF NOT EXISTS pgcrypto;" in install
-    assert "ADD COLUMN IF NOT EXISTS predecessor_hash TEXT NOT NULL DEFAULT ''" in install
-    assert "pg_advisory_xact_lock(4711)" in install          # appends serialize -> linear chain
-    assert "repeat('0', 64)" in install                      # genesis predecessor
-    assert "BEFORE INSERT ON stored_events" in install
-    assert "encode(NEW.state, 'hex')" in install             # bytea hashed deterministically
-
-    verify = files["shared/management/commands/eventstore_verify.py"]
-    assert "lag(hash) OVER (ORDER BY id)" in verify          # link check names the successor
-    assert "WHERE hash <> '' AND (bad_hash OR bad_link)" in verify  # pre-chain rows skipped
-    assert "raise CommandError" in verify                    # exit 1 with the first broken id
-
-    # installed on boot, after migrate; `shared` is an app so manage.py finds the commands
-    assert "manage.py migrate --noinput && python manage.py eventstore_hashchain" in files["Dockerfile"]
-    assert '"shared",' in files["config/settings.py"]
+@both
+@pytest.mark.parametrize("example", sorted(p.parent.name for p in EXAMPLES.glob("*/esdmgen.yaml")))
+def test_every_emitted_python_file_parses(adapter, example):
+    # catches a command emitted as a keyword (`def return(...)` for return-loan) or a
+    # duplicate argument: a SyntaxError the generator never sees
+    for path, text in example_files(adapter, example).items():
+        if path.endswith(".py"):
+            ast.parse(text, path)
 
 
-def test_domain_decide_evolve(files):
-    domain = files["tasks/domain.py"]
-    assert 'class Task(Aggregate):' in domain
-    assert 'OPEN = "open"' in domain and 'DELETED = "deleted"' in domain
-    assert '@event("Added")' in domain and '@event("Deleted")' in domain
-    # delete evolves to the final state; admit guards decide
-    assert "self.status = self.DELETED" in domain
-    assert 'self._admit("rename-task")' in domain
-    # admits are per-command, not the union of all commands' from-states
-    assert '"rename-task": (OPEN,),' in domain
-    assert "if self.status not in self._ADMITS[command]:" in domain
+@both
+@pytest.mark.parametrize("example", ["todo", "library"])
+def test_the_emitted_lifecycle_tests_pass_in_memory(tmp_path, adapter, example):
+    # catches a decider, fold or admit table the model's own given-when-then scenarios refute
+    root = write_files(tmp_path / "app", example_files(adapter, example))
+    run = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests"],
+                         cwd=root, capture_output=True, text=True, timeout=300)
+    assert run.returncode == 0, run.stdout[-3000:] + run.stderr[-2000:]
 
 
-def test_application_methods(files):
-    app = files["tasks/application.py"]
-    assert "class TodoApp(Application):" in app
-    assert "def add_task(self, title: str) -> str:" in app
-    assert "def rename_task(self, task_id: str, title: str) -> None:" in app
-
-
-def test_projection_folds(files):
-    proj = files["tasks/projections.py"]
-    assert 'PROJECTION = "tasks"' in proj
-    assert "RmTask.objects.update_or_create(" in proj           # task-added insert
-    assert "RmTask.objects.filter(id=task_id).update(title=event.title)" in proj
-    assert "RmTask.objects.filter(id=task_id).delete()" in proj  # task-deleted from live model
-    assert "RmDeletedTask.objects.update_or_create(" in proj     # task-deleted into archive
-
-
-def test_read_model_tables(files):
-    models = files["tasks/models.py"]
-    assert 'db_table = "rm_tasks"' in models
-    assert 'db_table = "rm_deleted_tasks"' in models
-    assert "class RmTask(models.Model):" in models
-
-
-def test_views_map_violation_to_409(files):
-    views = files["tasks/views.py"]
-    assert "status=409" in views
-    # creates return 200 {id} — harmonized with the nimbus family (C4)
-    assert 'JsonResponse({"id": result})' in views
-
-
-def test_catalog_contract(files):
-    catalog = json.loads(files["dev/catalog.json"])
+@both
+def test_catalog_contract(adapter):
+    catalog = json.loads(example_files(adapter, "todo")["dev/catalog.json"])
     assert catalog["domain"] == "todo"
     commands = {c["name"]: c for c in catalog["contexts"][0]["commands"]}
     assert commands["add-task"]["lifecycle"] == "create"
@@ -106,313 +112,245 @@ def test_catalog_contract(files):
     assert [c["name"] for c in tasks_rm["columns"]] == ["id", "title", "completed"]
 
 
-# --- policy wiring + caller-supplied identity (metering mini model) ----------
-
-_CORE = "schema.esdm.io/core/v1"
+# --- the write side over the store port -----------------------------------------------------
 
 
-def _metering_documents() -> list[dict]:
-    """Two contexts: `jobs` (primary, minted-identity source aggregate) and `billing`
-    (caller-identity `usage` aggregate + read model), wired by one metering policy."""
-    def scope(**kw):
-        return {"domain": "metering", **kw}
-
-    id_duration = {
-        "type": "object",
-        "properties": {"id": {"type": "string"}, "durationSeconds": {"type": "integer"}},
-        "required": ["id", "durationSeconds"],
-    }
-    return [
-        {"apiVersion": _CORE, "kind": "domain", "name": "metering"},
-        {"apiVersion": _CORE, "kind": "bounded-context", "name": "jobs", "scope": scope()},
-        {"apiVersion": _CORE, "kind": "bounded-context", "name": "billing", "scope": scope()},
-        {
-            "apiVersion": _CORE, "kind": "aggregate", "name": "job",
-            "scope": scope(boundedContext="jobs"),
-            "identifiedBy": {"source": "state", "field": "id"},
-            "state": {
-                "type": "object",
-                "properties": {"id": {"type": "string"}, "durationSeconds": {"type": "integer", "default": 0}},
-                "required": ["id"],
-            },
-        },
-        {
-            "apiVersion": _CORE, "kind": "event", "name": "job-started",
-            "scope": scope(boundedContext="jobs", aggregate="job"),
-            "data": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]},
-        },
-        {
-            "apiVersion": _CORE, "kind": "event", "name": "job-finished",
-            "scope": scope(boundedContext="jobs", aggregate="job"),
-            "data": id_duration,
-        },
-        {
-            "apiVersion": _CORE, "kind": "command", "name": "start-job",
-            "scope": scope(boundedContext="jobs", aggregate="job"),
-            "publishes": ["job-started"],
-        },
-        {
-            "apiVersion": _CORE, "kind": "command", "name": "finish-job",
-            "scope": scope(boundedContext="jobs", aggregate="job"),
-            "data": id_duration,
-            "publishes": ["job-finished"],
-        },
-        {
-            "apiVersion": _CORE, "kind": "aggregate", "name": "usage",
-            "scope": scope(boundedContext="billing"),
-            "identifiedBy": {"source": "state", "field": "id"},
-            "state": {
-                "type": "object",
-                "properties": {"id": {"type": "string"}, "durationSeconds": {"type": "integer", "default": 0}},
-                "required": ["id", "durationSeconds"],
-            },
-        },
-        {
-            "apiVersion": _CORE, "kind": "event", "name": "usage-recorded",
-            "scope": scope(boundedContext="billing", aggregate="usage"),
-            "data": id_duration,
-        },
-        {
-            # `record` is no create-verb, so pin create; declaring `id` in the data
-            # makes the identity caller-supplied (usage.id = the source job's id)
-            "apiVersion": _CORE, "kind": "command", "name": "record-usage",
-            "metadata": {"annotations": {"esdm-extensions.io/lifecycle": "create"}},
-            "scope": scope(boundedContext="billing", aggregate="usage"),
-            "data": id_duration,
-            "publishes": ["usage-recorded"],
-        },
-        {
-            "apiVersion": _CORE, "kind": "read-model", "name": "usages",
-            "scope": scope(boundedContext="billing"),
-            "paradigm": "tabular",
-            "schema": id_duration,
-            "projections": [{
-                "boundedContext": "billing", "aggregate": "usage",
-                "event": "usage-recorded",
-                "rule": "Insert a row with id and durationSeconds.",
-            }],
-        },
-        {
-            "apiVersion": _CORE, "kind": "query", "name": "list-usages",
-            "scope": scope(boundedContext="billing"),
-            "readModel": "usages",
-            "result": {"type": "array", "items": {"type": "object"}},
-        },
-        {
-            "apiVersion": _CORE, "kind": "policy", "name": "meter-finished-job",
-            "scope": scope(),
-            "handles": [{"boundedContext": "jobs", "aggregate": "job", "event": "job-finished"}],
-            "emits": [{"boundedContext": "billing", "aggregate": "usage", "command": "record-usage"}],
-        },
-        {
-            "apiVersion": "schema.esdm.io/given-when-then/v1", "kind": "feature",
-            "name": "usage-metering",
-            "scope": scope(boundedContext="billing", aggregate="usage"),
-            "scenarios": [{
-                "name": "record-usage-for-a-job",
-                "when": {"command": "record-usage", "data": {"id": "job-1", "durationSeconds": 60}},
-                "then": {"events": [{"event": "usage-recorded", "data": {"id": "job-1", "durationSeconds": 60}}]},
-            }],
-        },
-    ]
+def test_a_create_appends_on_a_pristine_subject_and_a_mutate_on_the_version_it_read(todo):
+    # catches a mutate appending without a version precondition, so a write in between is lost
+    app, store = todo
+    service = app.module("shared.runtime").get_app()
+    task_id = service.run_add_task("Buy milk")
+    service.run_rename_task(task_id, "Buy oat milk")
+    (s1, e1, p1, _), (s2, e2, p2, _) = store.appends
+    assert s1 == s2 == f"/task/{task_id}"
+    assert p1 == [store.is_subject_pristine(s1)] and p2 == [store.is_subject_on_version(s1, "1")]
+    assert [e.data for e in e1 + e2] == [{"id": task_id, "title": "Buy milk"},
+                                         {"id": task_id, "title": "Buy oat milk"}]
 
 
-@pytest.fixture(scope="module")
-def metering_files() -> dict[str, str]:
-    model = create_model(_metering_documents())
-    return DjangoEventSourcingAdapter().generate(model, {}).files()
+def test_a_lost_race_decides_again_and_three_answer_concurrency_conflict(todo, monkeypatch):
+    # catches a lost optimistic lock answered at once, or retried forever
+    app, store = todo
+    service = app.module("shared.runtime").get_app()
+    monkeypatch.setattr(app.module("shared.write").time, "sleep", lambda _s: None)
+    task_id = service.run_add_task("a")
+    store.races = 2
+    service.run_rename_task(task_id, "b")
+    assert store.load(f"/task/{task_id}").events[-1].data["title"] == "b"
+    store.races = 3
+    with pytest.raises(app.module("shared.errors").ConcurrencyConflict):
+        service.run_rename_task(task_id, "c")
 
 
-def test_reactions_cursor_dispatch_and_dedup(metering_files):
-    reactions = metering_files["shared/reactions.py"]
-    # the reactor's cursor lives in the first read-model context's position table
-    assert "from billing.models import ProjectionPosition" in reactions
-    assert 'POSITION = "__reactions__"' in reactions
-    assert "ProjectionPosition.objects.select_for_update().get_or_create(name=POSITION)" in reactions
-    # isinstance dispatch on the handle event class -> per-policy fn
-    assert "if isinstance(event, Job.Finished):" in reactions
-    assert "_meter_finished_job(app, event)" in reactions
-    # a policy-minted create inherits the source aggregate's id (usage.id = job.id)
-    assert "app.record_usage(str(event.originator_id), event.duration_seconds)" in reactions
-    # savepoint per dispatch; a redelivered event dedups instead of crashing
-    assert "with transaction.atomic():" in reactions
-    assert "except IntegrityError:" in reactions
+def test_a_mutate_on_an_unknown_or_deleted_task_is_an_illegal_transition(todo):
+    # catches a mutate that decides on an empty state, so a rename invents a task
+    app, store = todo
+    service = app.module("shared.runtime").get_app()
+    errors = app.module("shared.errors")
+    with pytest.raises(errors.IllegalTransition):
+        service.run_rename_task("nobody", "x")
+    task_id = service.run_add_task("a")
+    service.run_delete_task(task_id)
+    with pytest.raises(errors.IllegalTransition):
+        service.run_set_completion(task_id, True)
+    assert len(store.appends) == 2
 
 
-def test_views_react_before_project(metering_files, files):
-    # billing has the read model: policies fire first so projections fold their
-    # emitted events in the same request
-    billing = metering_files["billing/views.py"]
-    assert "from shared import reactions" in billing
-    assert billing.index("reactions.react(app)") < billing.index("projections.project(app)")
-    # jobs has aggregates but no read models: react still hooks in, and there is
-    # no projections module to import or call
-    jobs = metering_files["jobs/views.py"]
-    assert "reactions.react(app)" in jobs
-    assert "projections" not in jobs
-    # a policy-free model gets neither the module nor the hook
-    assert "shared/reactions.py" not in files
-    assert "reactions" not in files["tasks/views.py"]
+def test_an_id_the_store_cannot_hold_is_refused_before_anything_is_stored(todo):
+    app, store = todo
+    with pytest.raises(app.module("shared.errors").InvalidId):
+        app.module("shared.write").create("add-task", "/task/a b", [], "a b")
+    assert store.appends == []
 
 
-def test_caller_identity_domain(metering_files):
-    billing = metering_files["billing/domain.py"]
-    assert "from uuid import NAMESPACE_URL, UUID, uuid4, uuid5" in billing
-    assert '_USAGE_NS = uuid5(NAMESPACE_URL, "billing/usage")' in billing
-    # the model identity travels as a ctor param and is stored on the aggregate
-    assert 'def __init__(self, duration_seconds: int, esdm_id: str = "") -> None:' in billing
-    assert "self.esdm_id = esdm_id" in billing
-    # deterministic stream id from the carried identity; minted when absent
-    assert 'def create_id(cls, esdm_id: str = "", **_) -> UUID:' in billing
-    assert "return uuid5(_USAGE_NS, esdm_id) if esdm_id else uuid4()" in billing
-    # a minted-identity aggregate carries none of the machinery
-    jobs = metering_files["jobs/domain.py"]
-    assert "esdm_id" not in jobs and "create_id" not in jobs and "uuid5" not in jobs
+def test_refusals_answer_in_the_0004_envelope_and_other_errors_raise(todo):
+    # catches a 500 for a domain refusal, or a refusal hidden behind a generic answer
+    app, _ = todo
+    errors = app.module("shared.errors")
+    status, body = errors.to_http(errors.IllegalTransition("rename-task", "deleted"), "rename-task")
+    assert status == 409 and body["error"] == "CONFLICT"
+    assert body["details"]["errorCode"] == "ILLEGAL_TRANSITION"
+    assert errors.to_http(errors.SubjectNotPristine("/task/1"), "add-task")[0] == 409
+    assert errors.to_http(errors.ConcurrencyConflict("rename-task"), "rename-task")[0] == 409
+    assert errors.to_http(errors.InvalidId("a b"), "rename-task")[0] == 400
+    assert errors.to_http(app.module("shared.inputs").BadInput("title", "no"), "add-task")[0] == 400
+    assert errors.to_http(RuntimeError("bug"), "add-task") is None
 
 
-def test_caller_identity_service(metering_files):
-    app = metering_files["jobs/application.py"]  # primary context hosts the service
-    # the id param sits in its declared cmd.data position (the command view passes ALL fields)
-    assert "def record_usage(self, id: str, duration_seconds: int) -> str:" in app
-    assert "usage = Usage(duration_seconds, esdm_id=id)" in app
-    assert "return id or str(usage.id)" in app
+@both
+def test_views_answer_creates_with_the_id_and_refusals_through_to_http(adapter):
+    views = example_files(adapter, "todo")["tasks/views.py"]
+    assert 'JsonResponse({"id": result})' in views
+    assert "to_http(error, command)" in views
 
 
-def test_projection_keys_row_by_carried_identity(metering_files):
-    proj = metering_files["billing/projections.py"]
-    # getattr keeps replays of pre-carried-identity history working
-    assert 'usage_id = getattr(event, "esdm_id", "") or usage_id' in proj
-    assert "RmUsage.objects.update_or_create(" in proj
-    assert "id=usage_id" in proj
+# --- caller-supplied identity and policies (metering mini model) -------------------------------
 
 
-def test_dev_events_map_carried_identity(metering_files):
-    dev = metering_files["dev/views.py"]
-    assert 'Usage.Recorded: ("usage", "usage-recorded", "esdm_id"),' in dev
-    assert 'Job.Started: ("job", "job-started", None),' in dev
-    assert 'Job.Finished: ("job", "job-finished", None),' in dev
+def test_a_caller_identity_create_keys_the_subject_by_that_id(metering):
+    # catches a caller-supplied id replaced by a minted one, so the source job and its usage
+    # never meet, and a second create on it not refused
+    app, store = metering
+    service = app.module("shared.runtime").get_app()
+    assert service.run_record_usage("job-1", 60) == "job-1"
+    assert store.appends[0][0] == "/usage/job-1"
+    with pytest.raises(app.module("shared.errors").SubjectNotPristine):
+        service.run_record_usage("job-1", 61)
+    minted = service.run_start_job()
+    assert minted and store.appends[-1][0] == f"/job/{minted}"
 
 
-def test_feature_test_imports_primary_context_app(metering_files):
-    test = metering_files["tests/test_usage_metering.py"]
-    # the application service lives in `jobs` (primary), the feature in `billing`
-    assert "from jobs.application import MeteringApp" in test
-    # a caller-identity create takes the id literal in its declared position
-    assert 'usage_id = app.record_usage("job-1", 60)' in test
+def test_a_policy_sends_its_command_under_its_cause_once(metering):
+    # catches a policy whose command, handled again after a crash, writes a second time
+    app, store = metering
+    policies, events = app.module("policies"), app.module("shared.events")
+    finished = _event(events, app.module("jobs.domain").JOB_FINISHED, {"id": "job-7", "durationSeconds": 5}, 9)
+    assert policies.key_meter_finished_job(finished) == "job-7"
+    policies.on_meter_finished_job(finished)
+    policies.on_meter_finished_job(finished)
+    assert len(store.appends) == 1
+    subject, recorded, _, cause = store.appends[0]
+    assert subject == "/usage/job-7" and recorded[0].data == {"id": "job-7", "durationSeconds": 5}
+    assert cause == "policy_meter_finished_job_1:9:0"
 
 
-def test_reactor_is_at_least_once(metering_files):
-    reactions = metering_files["shared/reactions.py"]
-    # a failed dispatch reports False and the cursor stays BEFORE its event
-    assert "def _dispatch(app, event) -> bool:" in reactions
-    assert "def _meter_finished_job(app, event) -> bool:" in reactions
-    assert "return False" in reactions
-    assert "stalled = True" in reactions
+def test_a_policy_command_on_a_taken_subject_or_a_lost_race_is_raised(metering, monkeypatch):
+    # catches a reactor that read every failure (a lost race too) as "already reacted" and dropped
+    # it, or a taken subject (SUBJECT_NOT_PRISTINE, a refusal of the command itself) swallowed
+    app, store = metering
+    policies, events, errors = app.module("policies"), app.module("shared.events"), app.module("shared.errors")
+    service = app.module("shared.runtime").get_app()
+    service.run_record_usage("job-8", 1)
+    finished = _event(events, app.module("jobs.domain").JOB_FINISHED, {"id": "job-8", "durationSeconds": 5}, 10)
+    with pytest.raises(errors.SubjectNotPristine):  # the subject is taken by a request: an attempt
+        policies.on_meter_finished_job(finished)
+    assert len(store.appends) == 1
+
+    def lost(*_a, **_k):
+        raise errors.ConcurrencyConflict("record-usage")
+
+    monkeypatch.setattr(type(service), "run_record_usage", lost)
+    with pytest.raises(errors.ConcurrencyConflict):
+        policies.on_meter_finished_job(finished)
 
 
-def test_identity_param_dodges_model_field_collision():
+def test_an_event_of_the_wrong_shape_fails_the_policy_instead_of_sending_garbage(metering):
+    app, store = metering
+    policies, events = app.module("policies"), app.module("shared.events")
+    odd = _event(events, app.module("jobs.domain").JOB_FINISHED, {"id": 7, "durationSeconds": 5})
+    with pytest.raises(events.UndecodableEvent):
+        policies.on_meter_finished_job(odd)
+    assert store.appends == []
+
+
+@both
+def test_policies_without_read_models_still_keep_a_cursor(adapter):
+    # catches the cursor-less rescan: without a read model the reactor re-read the whole log
+    docs = [d for d in _metering_documents()
+            if d.get("kind") not in ("read-model", "query") and d.get("name") != "usage-metering"]
+    files = adapter().generate(create_model(docs), {}).files()
+    names = json.loads(files["modules.json"])["names"]["subscriptions"]
+    assert {"id": "policy_meter_finished_job_1", "kind": "policy", "item": "meter-finished-job",
+            "start": "end"} in names
+    worker = files["shared/management/commands/worker.py"]
+    assert ('feed.Subscription("policy_meter_finished_job_1", frozenset([\'metering.job.job-finished\']), '
+            "policies.on_meter_finished_job, policies.key_meter_finished_job)") in worker
+
+
+@both
+def test_identity_param_dodges_model_field_collision(adapter):
+    # catches a field that snakes to the reserved identity name: duplicate arguments
     docs = _metering_documents()
     for doc in docs:
         if doc.get("name") in ("usage-recorded", "record-usage"):
             doc["data"]["properties"]["esdmId"] = {"type": "string", "default": ""}
-    files = DjangoEventSourcingAdapter().generate(create_model(docs), {}).files()
-    billing = files["billing/domain.py"]
-    # the reserved param steps aside for a model field that snakes to esdm_id
-    assert 'esdm_id_: str = ""' in billing
-    assert "uuid5(_USAGE_NS, esdm_id_)" in billing
-    compile(billing, "billing/domain.py", "exec")  # duplicate args would SyntaxError
+    for path, text in adapter().generate(create_model(docs), {}).files().items():
+        if path.endswith(".py"):
+            compile(text, path, "exec")
 
 
-def test_carried_identity_mutates_load_via_create_id_and_carry_the_id():
-    docs = _metering_documents()
-    docs += [
-        {
-            "apiVersion": _CORE, "kind": "event", "name": "usage-adjusted",
-            "scope": {"domain": "metering", "boundedContext": "billing", "aggregate": "usage"},
-            "data": {
-                "type": "object",
-                "properties": {"id": {"type": "string"}, "durationSeconds": {"type": "integer"}},
-                "required": ["id", "durationSeconds"],
-            },
-        },
-        {
-            "apiVersion": _CORE, "kind": "command", "name": "adjust-usage",
-            "scope": {"domain": "metering", "boundedContext": "billing", "aggregate": "usage"},
-            "data": {
-                "type": "object",
-                "properties": {"id": {"type": "string"}, "durationSeconds": {"type": "integer"}},
-                "required": ["id", "durationSeconds"],
-            },
-            "publishes": ["usage-adjusted"],
-        },
-    ]
-    files = DjangoEventSourcingAdapter().generate(create_model(docs), {}).files()
-    # composed/model ids resolve through create_id, never a raw UUID() parse
-    app = files["jobs/application.py"]
-    assert "usage: Usage = self.repository.get(Usage.create_id(esdm_id=usage_id))" in app
-    assert "UUID(usage_id)" not in app
-    # the mutate event carries the model identity so folds key rows by it
-    billing = files["billing/domain.py"]
-    assert 'def _adjusted(self, duration_seconds: int, esdm_id: str = "") -> None:' in billing
-    assert "self._adjusted(duration_seconds, self.esdm_id)" in billing
+_ADJUST = (
+    {"apiVersion": _CORE, "kind": "event", "name": "usage-adjusted", "scope": _SCOPE,
+     "data": _id_and("durationSeconds", "integer")},
+    {"apiVersion": _CORE, "kind": "command", "name": "adjust-usage", "scope": _SCOPE,
+     "data": _id_and("durationSeconds", "integer"), "publishes": ["usage-adjusted"]},
+)
 
 
-def test_fold_maps_identity_columns_and_foreign_pk():
-    # invoices shape: pk is NOT the aggregate identity, and a non-pk column IS it
-    docs = _metering_documents()
-    docs += [
-        {
-            "apiVersion": _CORE, "kind": "event", "name": "entry-logged",
-            "scope": {"domain": "metering", "boundedContext": "billing", "aggregate": "usage"},
-            "data": {
-                "type": "object",
-                "properties": {"id": {"type": "string"}, "entryNumber": {"type": "string"}},
-                "required": ["id", "entryNumber"],
-            },
-        },
-        {
-            "apiVersion": _CORE, "kind": "command", "name": "log-entry",
-            "scope": {"domain": "metering", "boundedContext": "billing", "aggregate": "usage"},
-            "data": {
-                "type": "object",
-                "properties": {"id": {"type": "string"}, "entryNumber": {"type": "string"}},
-                "required": ["id", "entryNumber"],
-            },
-            "publishes": ["entry-logged"],
-        },
-        {
-            "apiVersion": _CORE, "kind": "read-model", "name": "ledger",
-            "scope": {"domain": "metering", "boundedContext": "billing"},
-            "paradigm": "tabular",
-            "schema": {
-                "type": "object",
-                "properties": {"entryNumber": {"type": "string"}, "id": {"type": "string"}},
-                "required": ["entryNumber", "id"],
-            },
-            "projections": [{
-                "boundedContext": "billing", "aggregate": "usage",
-                "event": "entry-logged",
-                "rule": "Insert a ledger row keyed by entryNumber.",
-            }],
-        },
-    ]
-    proj = DjangoEventSourcingAdapter().generate(create_model(docs), {}).files()["billing/projections.py"]
-    # the row key is the event's own pk field (snake-cased ORM kwarg), and the
-    # identity column maps to the fold's id var - never a phantom event.id
-    assert "entry_number=event.entry_number" in proj
-    assert '"id": usage_id' in proj
-    assert "event.id" not in proj
+@both
+def test_carried_identity_mutates_load_the_subject_of_that_id_and_carry_it(tmp_path, adapter):
+    # catches a mutate that parses the model id as a stream UUID, or drops it from the event
+    store = MemoryStore()
+    files = adapter().generate(create_model([*_metering_documents(), *_ADJUST]), {}).files()
+    with InProcess(write_files(tmp_path / "app", files), store) as app:
+        service = app.module("shared.runtime").get_app()
+        service.run_record_usage("job-1", 60)
+        service.run_adjust_usage("job-1", 30)
+    subject, events, preconditions, _ = store.appends[-1]
+    assert subject == "/usage/job-1" and preconditions == [store.is_subject_on_version(subject, "1")]
+    assert events[0].data == {"id": "job-1", "durationSeconds": 30}
 
 
-def test_reactions_without_read_models_require_carried_identity():
-    docs = [
-        d for d in _metering_documents()
-        if d.get("kind") not in ("read-model", "query") and d.get("name") != "usage-metering"
-    ]
-    for doc in docs:
-        # the builder shares one schema dict across docs; pop tolerates the rerun
-        if doc.get("name") in ("usage-recorded", "record-usage"):
-            doc["data"]["properties"].pop("id", None)
-            doc["data"]["required"] = ["durationSeconds"]
-    with pytest.raises(ValueError, match="meter-finished-job"):
-        DjangoEventSourcingAdapter().generate(create_model(docs), {})
+_LEDGER = (
+    {"apiVersion": _CORE, "kind": "event", "name": "entry-logged", "scope": _SCOPE, "data": _id_and("entryNumber")},
+    {"apiVersion": _CORE, "kind": "command", "name": "log-entry", "scope": _SCOPE, "data": _id_and("entryNumber"),
+     "publishes": ["entry-logged"]},
+    {"apiVersion": _CORE, "kind": "read-model", "name": "ledger",
+     "scope": {"domain": "metering", "boundedContext": "billing"}, "paradigm": "tabular",
+     "schema": {"type": "object", "properties": {"entryNumber": {"type": "string"}, "id": {"type": "string"}},
+                "required": ["entryNumber", "id"]},
+     "projections": [{"boundedContext": "billing", "aggregate": "usage", "event": "entry-logged",
+                      "rule": "Insert a ledger row keyed by entryNumber."}]},
+)
+
+
+@both
+def test_a_read_model_keyed_by_a_foreign_field_folds_by_that_field(tmp_path, adapter):
+    # catches a row keyed by the aggregate id when the read model's key is another field
+    files = adapter().generate(create_model([*_metering_documents(), *_LEDGER]), {}).files()
+    with InProcess(write_files(tmp_path / "app", files), MemoryStore()) as app:
+        projections, events = app.module("billing.projections"), app.module("shared.events")
+        domain = app.module("billing.domain")
+        logged = _event(events, domain.ENTRY_LOGGED, {"id": "u1", "entryNumber": "E-9"})
+        assert projections.key_ledger(logged) == "E-9"
+        recorded = _event(events, domain.USAGE_RECORDED, {"id": "u1", "durationSeconds": 1})
+        assert projections.key_ledger(recorded) is app.module("shared.keyed").SKIP
+
+
+@both
+def test_a_create_whose_field_names_the_aggregate_keeps_that_field(tmp_path, adapter):
+    # catches `title = TitleState(...)` overwriting the command's `title` argument, so the
+    # title-cataloged event carried the state object and the append failed to serialize it
+    store = MemoryStore()
+    with InProcess(write_files(tmp_path / "app", example_files(adapter, "library")), store) as app:
+        service = app.module("shared.runtime").get_app()
+        params = inspect.signature(service.run_catalog_title).parameters
+        args = {name: (["x"] if "list" in str(p.annotation).lower() else
+                       1 if "int" in str(p.annotation) else "Tschick") for name, p in params.items()}
+        service.run_catalog_title(**args)
+    assert store.appends[0][1][0].data["title"] == "Tschick"
+
+
+# --- per store ------------------------------------------------------------------------------
+
+
+def test_postgres_appends_take_the_lock_before_drawing_their_ids_and_notify():
+    # catches an id drawn before the append lock, so commits leave id order and a feed skips one
+    store = example_files(DjangoEventSourcingAdapter, "todo")["shared/store.py"]
+    schema = store.split('SCHEMA = """', 1)[1].split('"""', 1)[0]
+    append = schema.split("FUNCTION eventstore_append", 1)[1]
+    assert append.index("pg_advisory_xact_lock(p_lock)") < append.index("INSERT INTO eventstore")
+    assert "pg_notify('eventstore'" in append
+    assert "APPEND_LOCK = 4711" in store
+    assert "BEFORE INSERT ON eventstore" in schema and "repeat('0', 64)" in schema
+
+
+def test_postgres_is_healthy_only_once_it_listens_on_tcp():
+    # catches a socket-only pg_isready: it passed against the init-time server, the api
+    # connected during the restart and exited with "connection refused"
+    assert "pg_isready -h 127.0.0.1" in example_files(DjangoEventSourcingAdapter, "todo")["compose.yaml"]
+
+
+def test_esdb_target_emits_no_postgres():
+    files = example_files(DjangoEventSourcingDbAdapter, "todo")
+    assert "psycopg" not in files["requirements.txt"] and "postgres" not in files["compose.yaml"]

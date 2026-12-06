@@ -51,10 +51,30 @@ def _listy(value: Any) -> list:
 
 
 MAPPING_ANNOTATION = "esdm-extensions.io/mapping"
+LANG_ANNOTATION = "esdm-extensions.io/lang"
 
 
 def _annotation(doc: dict, key: str) -> Any:
     return _record(_record(doc.get("metadata")).get("annotations")).get(key)
+
+
+def _annotations(doc: dict) -> dict[str, str]:
+    return {str(k): str(v) for k, v in _record(_record(doc.get("metadata")).get("annotations")).items()}
+
+
+def is_feel_document(doc: dict) -> bool:
+    """0002's document switch: the rule strings of this document are FEEL."""
+    return str(_annotation(doc, LANG_ANNOTATION) or "").strip().lower() == "feel"
+
+
+def feel_source(text: Any, document_is_feel: bool) -> str | None:
+    """The FEEL source of a rule string, or None when it is prose (0002: a `feel:` prefix opts one string in)."""
+    if not isinstance(text, str):
+        return None
+    stripped = text.strip()
+    if stripped.startswith("feel:"):
+        return stripped[len("feel:"):].strip()
+    return stripped if document_is_feel else None
 
 
 # --- schema ------------------------------------------------------------------
@@ -72,12 +92,13 @@ class Field:
     # FEEL could not bind a path or a collection element - the parser was never the obstacle.
     nested: tuple["Field", ...] = ()
     element: "Field | None" = None
+    format: str | None = None
 
     def with_identity(self, is_identity: bool) -> "Field":
         return Field(
             self.name, self.json_type, self.required,
             self.default, self.has_default, is_identity,
-            self.nested, self.element,
+            self.nested, self.element, self.format,
         )
 
     def property_named(self, property_name: str) -> "Field | None":
@@ -136,6 +157,7 @@ def _build_field(name: str, spec: Any, required: bool) -> Field:
         has_default="default" in spec,
         nested=nested,
         element=element,
+        format=str(spec["format"]) if spec.get("format") else None,
     )
 
 
@@ -255,6 +277,7 @@ class ReadModel:
     paradigm: str | None
     columns: Schema
     projections: list[Projection] = field(default_factory=list)
+    annotations: dict[str, str] = field(default_factory=dict)
 
     def primary_key(self) -> str:
         identity = next((c for c in self.columns if c.is_identity), None)
@@ -266,6 +289,12 @@ class ReadModel:
         return any(p.event == event for p in self.projections)
 
 
+@dataclass(frozen=True)
+class Constraint:
+    name: str
+    rule: str
+
+
 @dataclass
 class Query:
     name: str
@@ -273,9 +302,16 @@ class Query:
     bounded_context: str
     read_model: str
     parameters: Schema
+    # 0008: the raw JSON Schema of `parameters` (enum, minimum, maximum, maxLength live here)
+    raw_parameters: dict = field(default_factory=dict)
+    constraints: tuple[Constraint, ...] = ()
+    annotations: dict[str, str] = field(default_factory=dict)
+    feel: bool = False
+    result_is_list: bool = True
+    paradigm: str | None = None
 
     def is_get(self) -> bool:
-        return bool(self.parameters.fields)
+        return not self.result_is_list
 
 
 @dataclass
@@ -304,6 +340,112 @@ class Policy:
     emit_command: str
     # Raw `esdm-extensions.io/mapping` (proposal 0005); empty = the default convention.
     mapping: str = ""
+
+
+@dataclass(frozen=True)
+class BoundaryKey:
+    name: str
+    source: str
+    field: str | None
+
+
+@dataclass(frozen=True)
+class Consult:
+    bounded_context: str
+    aggregate: str
+    event: str
+    criteria: str
+
+
+@dataclass(frozen=True)
+class NamedRule:
+    name: str
+    rule: str
+
+
+@dataclass(frozen=True)
+class Boundary:
+    """A dynamic consistency boundary (0007): a rule across the events of many records."""
+
+    name: str
+    domain: str
+    bounded_context: str
+    keys: tuple[BoundaryKey, ...]
+    consults: tuple[Consult, ...]
+    invariants: tuple[NamedRule, ...]
+    feel: bool
+
+
+@dataclass(frozen=True)
+class EventRef:
+    bounded_context: str
+    aggregate: str
+    event: str
+
+
+@dataclass(frozen=True)
+class CommandRef:
+    bounded_context: str
+    aggregate: str
+    command: str
+
+
+@dataclass(frozen=True)
+class Timer:
+    name: str
+    after_value: int | None = None
+    after_unit: str | None = None
+    at: str | None = None
+
+
+@dataclass(frozen=True)
+class Reaction:
+    event: EventRef | None
+    timer: str | None
+    rule: str
+    set_timers: tuple[str, ...]
+    cancel_timers: tuple[str, ...]
+    emits: tuple[CommandRef, ...]
+
+
+@dataclass(frozen=True)
+class ProcessManager:
+    """A process manager (0006): correlated instances, timers and FEEL reactions."""
+
+    name: str
+    domain: str
+    delivery: str
+    idempotency_owner: str
+    correlation_field: str
+    state: Schema
+    starts_when: tuple[EventRef, ...]
+    ends_when: tuple[NamedRule, ...]
+    timers: tuple[Timer, ...]
+    reactions: tuple[Reaction, ...]
+    feel: bool
+
+
+@dataclass(frozen=True)
+class ExternalSystem:
+    name: str
+    direction: str
+    category: str
+    capabilities: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class SideEffect:
+    type: str
+    external_system: str | None
+    rule: str
+
+
+@dataclass(frozen=True)
+class EventHandler:
+    name: str
+    delivery: str
+    handles: tuple[EventRef, ...]
+    side_effects: tuple[SideEffect, ...]
 
 
 @dataclass(frozen=True)
@@ -340,6 +482,13 @@ class Model:
     bounded_contexts: list[BoundedContext] = field(default_factory=list)
     features: list[Feature] = field(default_factory=list)
     policies: list[Policy] = field(default_factory=list)
+    boundaries: list[Boundary] = field(default_factory=list)
+    process_managers: list[ProcessManager] = field(default_factory=list)
+    external_systems: list[ExternalSystem] = field(default_factory=list)
+    event_handlers: list[EventHandler] = field(default_factory=list)
+    # 0010 wiring files: system name -> parsed YAML, per side
+    outbound: dict[str, dict] = field(default_factory=dict)
+    inbound: dict[str, dict] = field(default_factory=dict)
 
     def aggregates(self) -> list[Aggregate]:
         return [a for c in self.bounded_contexts for a in c.aggregates]
@@ -501,12 +650,19 @@ def create_model(documents: list[dict]) -> Model:
                 paradigm=doc.get("paradigm"),
                 columns=Schema.from_raw(doc.get("schema")),
                 projections=projections,
+                annotations=_annotations(doc),
             )
         )
 
     for doc in by_kind.get("query", []):
         scope = _record(doc.get("scope"))
         ctx = context(scope.get("boundedContext"))
+        document_is_feel = is_feel_document(doc)
+        constraints = tuple(
+            Constraint(str(_record(c).get("name") or f"constraint-{i + 1}"), str(_record(c).get("rule") or ""))
+            for i, c in enumerate(_listy(doc.get("constraints")))
+        )
+        rules_are_feel = document_is_feel or any(c.rule.strip().startswith("feel:") for c in constraints)
         ctx.queries.append(
             Query(
                 name=str(doc.get("name")),
@@ -514,6 +670,16 @@ def create_model(documents: list[dict]) -> Model:
                 bounded_context=ctx.name,
                 read_model=str(doc.get("readModel")),
                 parameters=Schema.from_raw(doc.get("parameters")),
+                raw_parameters=_record(doc.get("parameters")),
+                constraints=tuple(
+                    Constraint(c.name, feel_source(c.rule, document_is_feel))
+                    for c in constraints
+                    if feel_source(c.rule, document_is_feel) is not None
+                ),
+                annotations=_annotations(doc),
+                feel=rules_are_feel,
+                result_is_list=_record(doc.get("result")).get("type", "array") == "array",
+                paradigm=doc.get("paradigm"),
             )
         )
 
@@ -549,6 +715,131 @@ def create_model(documents: list[dict]) -> Model:
         bounded_contexts=list(contexts.values()),
         features=features,
         policies=policies,
+        boundaries=[_parse_boundary(d, domain_name) for d in by_kind.get("dynamic-consistency-boundary", [])],
+        process_managers=[_parse_process_manager(d, domain_name) for d in by_kind.get("process-manager", [])],
+        external_systems=[
+            ExternalSystem(
+                name=str(d.get("name")),
+                direction=str(d.get("direction") or "outbound"),
+                category=str(d.get("category") or ""),
+                capabilities=tuple(str(c) for c in _listy(d.get("capabilities"))),
+            )
+            for d in by_kind.get("external-system", [])
+        ],
+        event_handlers=[
+            EventHandler(
+                name=str(d.get("name")),
+                delivery=str(d.get("deliveryGuarantee") or "at-least-once"),
+                handles=tuple(_event_ref(h) for h in _listy(d.get("handles"))),
+                side_effects=tuple(
+                    SideEffect(
+                        type=str(_record(e).get("type") or ""),
+                        external_system=_record(e).get("externalSystem"),
+                        rule=str(_record(e).get("rule") or ""),
+                    )
+                    for e in _listy(d.get("sideEffects"))
+                ),
+            )
+            for d in by_kind.get("event-handler", [])
+        ],
+    )
+
+
+def _event_ref(raw: Any) -> EventRef:
+    raw = _record(raw)
+    return EventRef(
+        str(raw.get("boundedContext") or "default"), str(raw.get("aggregate") or ""), str(raw.get("event") or "")
+    )
+
+
+def _parse_boundary(doc: dict, domain: str) -> Boundary:
+    document_is_feel = is_feel_document(doc)
+    consults = tuple(
+        Consult(
+            str(_record(c).get("boundedContext") or "default"),
+            str(_record(c).get("aggregate") or ""),
+            str(_record(c).get("event") or ""),
+            feel_source(_record(c).get("criteria"), document_is_feel) or "",
+        )
+        for c in _listy(doc.get("consults"))
+    )
+    invariants = tuple(
+        NamedRule(str(_record(i).get("name") or f"invariant-{n + 1}"), feel_source(_record(i).get("rule"), document_is_feel) or "")
+        for n, i in enumerate(_listy(doc.get("invariants")))
+    )
+    raw_rules = [_record(c).get("criteria") for c in _listy(doc.get("consults"))] + [
+        _record(i).get("rule") for i in _listy(doc.get("invariants"))
+    ]
+    feel = bool(raw_rules) and all(feel_source(r, document_is_feel) is not None for r in raw_rules)
+    return Boundary(
+        name=str(doc.get("name")),
+        domain=domain,
+        bounded_context=str(_record(doc.get("scope")).get("boundedContext") or "default"),
+        keys=tuple(
+            BoundaryKey(str(_record(k).get("name")), str(_record(k).get("source") or ""), _record(k).get("field"))
+            for k in _listy(doc.get("identifiedBy"))
+        ),
+        consults=consults,
+        invariants=invariants,
+        feel=feel,
+    )
+
+
+def _parse_process_manager(doc: dict, domain: str) -> ProcessManager:
+    document_is_feel = is_feel_document(doc)
+    timers = []
+    for raw in _listy(doc.get("timers")):
+        raw = _record(raw)
+        after = _record(raw.get("after"))
+        timers.append(
+            Timer(
+                name=str(raw.get("name")),
+                after_value=int(after["value"]) if "value" in after else None,
+                after_unit=str(after.get("unit")) if after.get("unit") else None,
+                at=str(raw["at"]) if raw.get("at") else None,
+            )
+        )
+    reactions = []
+    rules = []
+    for raw in _listy(doc.get("reactions")):
+        raw = _record(raw)
+        when = _record(raw.get("when"))
+        rules.append(raw.get("rule"))
+        reactions.append(
+            Reaction(
+                event=_event_ref(when) if when.get("event") else None,
+                timer=str(when["timer"]) if when.get("timer") else None,
+                rule=feel_source(raw.get("rule"), document_is_feel) or str(raw.get("rule") or ""),
+                set_timers=tuple(str(t) for t in _listy(raw.get("setTimers"))),
+                cancel_timers=tuple(str(t) for t in _listy(raw.get("cancelTimers"))),
+                emits=tuple(
+                    CommandRef(
+                        str(_record(e).get("boundedContext") or "default"),
+                        str(_record(e).get("aggregate") or ""),
+                        str(_record(e).get("command") or ""),
+                    )
+                    for e in _listy(raw.get("emits"))
+                ),
+            )
+        )
+    ends = []
+    for n, raw in enumerate(_listy(doc.get("endsWhen"))):
+        raw = _record(raw)
+        rules.append(raw.get("condition"))
+        ends.append(NamedRule(str(raw.get("name") or f"end-{n + 1}"), feel_source(raw.get("condition"), document_is_feel) or ""))
+    feel = all(feel_source(r, document_is_feel) is not None for r in rules if r is not None)
+    return ProcessManager(
+        name=str(doc.get("name")),
+        domain=domain,
+        delivery=str(doc.get("deliveryGuarantee") or "at-least-once"),
+        idempotency_owner=str(_record(doc.get("idempotency")).get("owner") or "self"),
+        correlation_field=str(_record(doc.get("correlatedBy")).get("field") or "id"),
+        state=Schema.from_raw(doc.get("state")),
+        starts_when=tuple(_event_ref(e) for e in _listy(doc.get("startsWhen"))),
+        ends_when=tuple(ends),
+        timers=tuple(timers),
+        reactions=tuple(reactions),
+        feel=feel,
     )
 
 

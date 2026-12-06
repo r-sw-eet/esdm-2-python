@@ -5,11 +5,14 @@ from __future__ import annotations
 from ...model import Field
 
 _PY_TYPE = {"string": "str", "boolean": "bool", "integer": "int", "number": "float"}
-_ZERO = {"string": '""', "boolean": "False", "integer": "0", "number": "0.0"}
+_ZERO = {"string": '""', "boolean": "False", "integer": "0", "number": "0.0", "array": "[]", "object": "{}"}
+# containers stay out of _PY_TYPE: they annotate, but coercing a payload through
+# list()/dict() would silently shred a malformed scalar instead of rejecting it.
+_CONTAINER = {"array": "list", "object": "dict"}
 
 
 def py_type(field: Field) -> str:
-    return _PY_TYPE.get(field.json_type, "object")
+    return _PY_TYPE.get(field.json_type) or _CONTAINER.get(field.json_type, "object")
 
 
 def zero_literal(field: Field) -> str:
@@ -25,7 +28,9 @@ def default_literal(field: Field) -> str:
 
 def is_mutable_default(field: Field) -> bool:
     """A dataclass field defaulting to a mutable container needs a default_factory."""
-    return field.has_default and isinstance(field.default, (list, dict, set))
+    if not field.has_default:
+        return field.json_type in _CONTAINER
+    return isinstance(field.default, (list, dict, set))
 
 
 def dataclass_default(field: Field) -> str:
@@ -33,6 +38,8 @@ def dataclass_default(field: Field) -> str:
     is a ValueError at class definition, so route it through default_factory."""
     if not is_mutable_default(field):
         return default_literal(field)
+    if not field.has_default:
+        return f"field(default_factory={_CONTAINER[field.json_type]})"
     factory = {list: "list", dict: "dict", set: "set"}[type(field.default)]
     if not field.default:
         return f"field(default_factory={factory})"
@@ -51,12 +58,15 @@ def model_field(field: Field, is_pk: bool) -> str:
         default = repr(field.default) if field.has_default else "False"
         return f"models.BooleanField(default={default})"
     if field.json_type == "integer":
-        return "models.BigIntegerField(default=0)" if is_pk else "models.IntegerField()"
+        return "models.BigIntegerField(default=0)" if is_pk else "models.BigIntegerField()"
     if field.json_type == "number":
         return "models.FloatField()"
+    if field.json_type in _CONTAINER:
+        return f"models.JSONField(default={_CONTAINER[field.json_type]})"
+    # text, not varchar(255): a longer value would fail the projector, and every request with it
     if is_pk:
-        return "models.CharField(primary_key=True, max_length=255)"
-    return "models.CharField(max_length=255)"
+        return "models.TextField(primary_key=True)"
+    return "models.TextField()"
 
 
 def migration_field(field: Field, is_pk: bool) -> str:
@@ -67,9 +77,11 @@ def migration_field(field: Field, is_pk: bool) -> str:
     if field.json_type == "integer":
         if is_pk:
             return "models.BigIntegerField(default=0, primary_key=True, serialize=False)"
-        return "models.IntegerField()"
+        return "models.BigIntegerField()"
     if field.json_type == "number":
         return "models.FloatField()"
+    if field.json_type in _CONTAINER:
+        return f"models.JSONField(default={_CONTAINER[field.json_type]})"
     if is_pk:
-        return "models.CharField(max_length=255, primary_key=True, serialize=False)"
-    return "models.CharField(max_length=255)"
+        return "models.TextField(primary_key=True, serialize=False)"
+    return "models.TextField()"

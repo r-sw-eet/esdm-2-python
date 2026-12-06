@@ -86,6 +86,16 @@ def test_conditionals_parse_bind_and_compile():
         parse("if a then b")
 
 
+def test_a_conditional_takes_the_branch_its_condition_names():
+    # catches a then/else swap, which a test on the compiled text alone passes
+    from esdm2python import mapping
+
+    for source in ('if quantity > 1 then "many" else "one"', '{ size: if quantity > 1 then "many" else "one" }'):
+        node = mapping.parse(source)["size"] if source.startswith("{") else parse(source)
+        compiled, _, _ = compile_to_python(node, lambda n: f"d[{n!r}]")
+        assert [eval(compiled, {}, {"d": {"quantity": q}}) for q in (2, 1)] == ["many", "one"], source
+
+
 def test_unary_minus_compiles():
     # the emitter called a name that does not exist in scope, so this raised at generation time
     compiled, _, _ = compile_to_python(parse("-amount > 1"), lambda n: "self." + n)
