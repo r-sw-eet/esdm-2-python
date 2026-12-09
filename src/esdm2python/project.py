@@ -13,6 +13,10 @@ from typing import Protocol, runtime_checkable
 from .model import Model
 
 
+# what the last generation wrote here, one path per line
+LIST_PATH = ".generated-files"
+
+
 class GeneratedProject:
     def __init__(self) -> None:
         self._files: dict[str, str] = {}
@@ -24,7 +28,12 @@ class GeneratedProject:
         return dict(self._files)
 
     def write_to(self, directory: str | Path) -> list[str]:
+        """Writes the tree, and removes what the last generation wrote there and this one does not."""
         root = Path(directory)
+        for path in self._last_written(root):
+            if path not in self._files:
+                (root / path).unlink(missing_ok=True)
+        self.add(LIST_PATH, "".join(f"{path}\n" for path in sorted(self._files) if path != LIST_PATH))
         written: list[str] = []
         for relative_path, contents in self._files.items():
             target = root / relative_path
@@ -32,6 +41,17 @@ class GeneratedProject:
             target.write_text(contents)
             written.append(str(target))
         return written
+
+    @staticmethod
+    def _last_written(root: Path) -> list[str]:
+        """By the list of the last generation; a line that leads out of the folder is none of its files."""
+        try:
+            lines = (root / LIST_PATH).read_text().splitlines()
+        except FileNotFoundError:
+            return []
+        home = root.resolve()
+        return [line for line in lines if line and "\0" not in line and (root / line).parent.resolve().is_relative_to(home)
+                and not (root / line).is_dir()]
 
 
 @runtime_checkable

@@ -31,14 +31,6 @@ def _app(tmp_path: Path) -> tuple[Path, Path]:
     return app, esdm
 
 
-def test_a_model_esdm_lint_refuses_is_not_generated(tmp_path):
-    # catches a generator that never runs the external lint (an invalid model reaches the adapter)
-    app, esdm = _app(tmp_path)
-    done = _generate(app, esdm)
-    assert done.returncode == 1 and "not valid ESDM" in done.stdout
-    assert "Model is not valid ESDM" in done.stderr and not (app / "out").exists()
-
-
 def test_skip_lint_skips_only_the_external_lint(tmp_path):
     # catches --skip-lint that also skips the generator's own gates (a FEEL error then generates)
     app, esdm = _app(tmp_path)

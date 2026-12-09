@@ -11,7 +11,7 @@ from ... import external as x0010
 from ... import process_managers as p0006
 from ... import queries as q0008
 from ... import subscriptions as s0000
-from ...model import Model
+from ...model import Model, known
 from ...names import snake
 
 FORMAT = "esdm-extensions.io/modules/v1"
@@ -78,7 +78,7 @@ def _functions(module: str, held: set[str]) -> dict[str, str]:
 
 def document(adapter, model: Model) -> str:
     held = _concerns(model)
-    policies = adapter._resolvable_policies(model)
+    policies = adapter._policies
     primary = next((c for c in model.bounded_contexts if c.aggregates), None)
     workers = ["shared/workers.py"] if (adapter._worker_names(model) or adapter._has_inbound(model)
                                         or p0006.active(model)) else []
@@ -88,12 +88,12 @@ def document(adapter, model: Model) -> str:
         "errors": ["shared/errors.py"],
         "failure": ["shared/subscriptions.py"],
         "registry": ["shared/subscriptions.py", "shared/cursor.py", "shared/app.py",
-                     *(["shared/pm_engine.py"] if p0006.active(model) else [])],
+                     *(["shared/process_engine.py"] if p0006.active(model) else [])],
         "cursor": ["shared/cursor.py"],
         "subscription": ["shared/feed.py", "shared/keyed.py"],
         "reaction": ["shared/reaction.py"],
-        "process": ["shared/pm_engine.py", *workers] if p0006.active(model) else [],
-        "rows": ["shared/mongo.py", *(f"{c.name}/projections.py" for c in model.bounded_contexts if c.read_models)],
+        "process": ["shared/process_manager.py", "shared/process_engine.py", *workers] if p0006.active(model) else [],
+        "rows": ["shared/rows.py", "shared/mongo.py", *(f"{c.name}/projections.py" for c in model.bounded_contexts if c.read_models)],
         "query": ["shared/query.py"],
         "boundary": ["shared/boundaries.py", "shared/store.py"] if b0007.active(model) else [],
         "app": ["shared/app.py", "shared/health.py", "dev/views.py",
@@ -105,13 +105,13 @@ def document(adapter, model: Model) -> str:
         modules[module] = {"files": listed if functions else [], "functions": functions}
     for context in model.bounded_contexts:
         for aggregate in context.aggregates:
-            names = ["evolve", "fold", "admit", "subject"]
-            names += [f"decide_{snake(c.name)}" for c in aggregate.commands]
-            names += [f"run_{snake(c.name)}" for c in aggregate.commands]
+            functions = {name: name for name in ["evolve", "fold", "admit", "subject"]}
+            functions |= {f"decide_{snake(c.name)}": f"decide_{snake(c.name)}" for c in aggregate.commands}
+            functions |= {f"run_{snake(c.name)}": adapter._run_name(c) for c in aggregate.commands}
             modules[f"aggregate.{aggregate.name}"] = {
                 "files": [f"{context.name}/aggregates/{adapter._aggregate_module(aggregate)}.py",
-                          f"{primary.name}/application.py"],
-                "functions": {n: n for n in names},
+                          f"{known(primary).name}/application.py"],
+                "functions": functions,
             }
         for rm in context.read_models:
             names = [f"key_{snake(rm.name)}", f"project_{snake(rm.name)}"]
@@ -171,7 +171,7 @@ def _names(adapter, model: Model, policies: list) -> dict:
         "roles": ["api", "worker", "all"],
         "services": ["eventstore", "readstore", "api", "worker"],
         "ops": ["status", "retry", "skip", "retry-instance", "skip-instance"],
-        "healthStatus": ["httpApi", "eventStore", "readStore", "subscriptions", "processes"],
+        "healthStatus": ["httpApi", "eventStore", "readStore", "subscriptions", "processes", "worker"],
     }
     if adapter.store["module_store"] == "postgresql":
         names["eventStore"] = {"table": "eventstore", "appendLock": 4711, "notifyChannel": "eventstore"}

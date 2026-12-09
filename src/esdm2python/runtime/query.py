@@ -14,6 +14,8 @@ import re
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 
+from .values import in_utc, is_day
+
 # a read model's texts come back on every query: their words and sort copies are folded once
 FOLDED_LIMIT = 50_000
 # a factor depends only on the query word and the stored word, and both kinds of words recur
@@ -21,10 +23,12 @@ FACTOR_LIMIT = 200_000
 DEFAULT_PAGE_SIZE = 50
 DEFAULT_MAX_PAGE_SIZE = 200
 EARTH_RADIUS_M = 6371000
-_NO_SPELLINGS: tuple[frozenset[str], frozenset[str]] = (frozenset(), frozenset())
+_NO_SPELLINGS: tuple[set[str], set[str]] = (set(), set())  # shared, never changed
 
-_INTEGER = re.compile(r"^[+-]?\d+$")
-_NUMBER = re.compile(r"^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$")
+MAX_WHOLE = 2**53 - 1
+_PAGE_DIGITS = 18  # a longer page number is beyond the last page just the same
+_INTEGER = re.compile(r"-?(0|[1-9][0-9]*)")
+_NUMBER = re.compile(r"-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?")
 _FIRST = {"ä": "ae", "ö": "oe", "ü": "ue", "ß": "ss"}
 _SECOND = {"ä": "a", "ö": "o", "ü": "u", "ß": "ss"}
 _FIRST_SPELLING, _SECOND_SPELLING = str.maketrans(_FIRST), str.maketrans(_SECOND)
@@ -70,7 +74,7 @@ class Candidate(dict):
 
 
 class QueryRefusal(Exception):
-    """A request that does not fit the query's parameters: 400 in 0004's error shape."""
+    """A request that does not fit the query's parameters: 400 in 1003's error shape."""
 
     def __init__(self, parameter: str, message: str, code: str = "INVALID_PARAMETER") -> None:
         super().__init__(message)
@@ -143,7 +147,8 @@ def _words_with_second(text: str) -> tuple[tuple[str, str | None], ...]:
 
 
 def _digits(word: str) -> str:
-    out, run = [], []
+    out: list[str] = []
+    run: list[str] = []
 
     def flush() -> None:
         if not run:
@@ -175,15 +180,13 @@ def sort_value(value):
 
 
 def stem(word: str) -> str:
-    """The light German stemmer of 0009 §1: one suffix cut, the rest at least 5 characters."""
+    """The light stemmer of 0009 §1: the longest suffix that fits is cut when at least 5 characters remain."""
     for suffix in _STEM_SUFFIXES:
         if word.endswith(suffix):
             rest = word[: -len(suffix)]
-            if len(rest) < 5:
-                return word
             if suffix.startswith("e") and rest[-1:] in ("a", "o", "u"):
-                return word  # ue, ae and oe keep their second letter
-            return rest
+                continue  # ue, ae and oe keep their second letter, so a shorter suffix may fit
+            return rest if len(rest) >= 5 else word
     return word
 
 
@@ -235,23 +238,45 @@ def _declared(spec: dict) -> dict:
     return params
 
 
+def _number(name: str, raw: str) -> float:
+    value = float(raw) if _NUMBER.fullmatch(raw) else math.inf
+    if not math.isfinite(value):
+        raise QueryRefusal(name, f'{name} must be a number')
+    return value + 0.0  # -0 reads as 0
+
+
 def _convert(name: str, raw: str, schema: dict):
     kind = schema.get("type", "string")
     if kind == "integer":
-        if not _INTEGER.match(raw.strip()):
+        # Only a page has no upper limit: one beyond the last is empty (0008 section 5).
+        if not _INTEGER.fullmatch(raw) or (name != "page" and len(raw) > 17) or (
+                name != "page" and abs(int(raw)) > MAX_WHOLE):
             raise QueryRefusal(name, f'{name} must be an integer')
-        return int(raw)
+        return int(raw[:_PAGE_DIGITS])
     if kind == "number":
-        if not _NUMBER.match(raw.strip()):
-            raise QueryRefusal(name, f'{name} must be a number')
-        return float(raw)
+        return _number(name, raw)
     if kind == "boolean":
         if raw not in ("true", "false"):
             raise QueryRefusal(name, f'{name} must be true or false')
         return raw == "true"
     if "\x00" in raw:
         raise QueryRefusal(name, f'{name} must not contain a NUL character')
+    if schema.get("format") == "date-time":
+        moment = in_utc(raw)
+        if moment is None:
+            raise QueryRefusal(name, f'{name} must be a date-time with a time zone')
+        return moment
+    if schema.get("format") == "date" and not is_day(raw):
+        raise QueryRefusal(name, f'{name} must be an existing day')
     return unicodedata.normalize("NFC", raw)
+
+
+def _default(schema: dict):
+    """As a request would give it: a date-time in UTC."""
+    value, items = schema["default"], schema.get("items") or {}
+    if isinstance(value, list):
+        return [_default({**items, "default": item}) for item in value]
+    return in_utc(value) or value if schema.get("format") == "date-time" and isinstance(value, str) else value
 
 
 def _check(name: str, value, schema: dict) -> None:
@@ -269,6 +294,14 @@ def _check(name: str, value, schema: dict) -> None:
 
 def parse_params(spec: dict, query: dict[str, list[str]]) -> dict:
     """The request's parameters, typed and checked; raises QueryRefusal on anything that does not fit."""
+    try:
+        return _parse_params(spec, query)
+    except QueryRefusal as refusal:
+        refusal.query = spec["name"]
+        raise
+
+
+def _parse_params(spec: dict, query: dict[str, list[str]]) -> dict:
     params = _declared(spec)
     values: dict = {}
     for name in sorted(query):
@@ -277,7 +310,7 @@ def parse_params(spec: dict, query: dict[str, list[str]]) -> dict:
     for name, schema in params.items():
         if name not in query:
             if "default" in schema:
-                values[name] = schema["default"]
+                values[name] = _default(schema)
             continue
         raw = query[name]
         if schema.get("type") == "array":
@@ -305,7 +338,7 @@ def parse_params(spec: dict, query: dict[str, list[str]]) -> dict:
 
 def _point(raw: str) -> tuple[float, float]:
     parts = raw.split(",")
-    if len(parts) != 2 or not all(_NUMBER.match(p.strip()) for p in parts):
+    if len(parts) != 2 or not all(_NUMBER.fullmatch(p.strip()) for p in parts):
         raise QueryRefusal("near", 'near must be a point <lat>,<lng>')
     lat, lng = float(parts[0]), float(parts[1])
     if not (-90 <= lat <= 90 and -180 <= lng <= 180):
@@ -489,7 +522,8 @@ def _order(spec: dict, sort: str | None, scored: list[tuple[dict, float, int | N
                 out.append((distance if distance is not None else math.inf, False))
             else:
                 out.append((_component(kinds.get(name, "text"), row.get(name)), descending))
-        out.append((_component(kinds.get(key, "text"), row.get(key)), False))
+        own = row.get(key)
+        out.append(((1, own.encode()) if isinstance(own, str) else _component("number", own), False))
         return out
 
     # each row's sort copy once, then one stable pass per component from the last to the first
@@ -498,6 +532,20 @@ def _order(spec: dict, sort: str | None, scored: list[tuple[dict, float, int | N
         descending = position < len(parts) and parts[position].startswith("-")
         decorated.sort(key=lambda item: item[0][position][0], reverse=descending)
     return [entry for _, entry in decorated]
+
+
+def _away(row: dict, geo, near: tuple[float, float] | None) -> int | None:
+    """The distance of a row from `near`; None without a point to measure from or of its own."""
+    if near is None:
+        return None
+    lat, lng = row.get(geo[0]), row.get(geo[1])
+    if lat is None or lng is None:
+        return None
+    return distance_m(near[0], near[1], float(lat), float(lng))
+
+
+def _hit(matched: list[str], distance: int | None) -> dict:
+    return {"matchedIn": matched} if distance is None else {"matchedIn": matched, "distance": distance}
 
 
 # --- the answer (0008 §5, 0009 §5 and §7) --------------------------------------------------
@@ -540,16 +588,18 @@ def answer(spec: dict, rows: list[dict], values: dict, corpus: tuple[set[str], s
     query_words = search.query_words(q) if search and isinstance(q, str) and q.strip() else []
     facets = spec.get("facets") or []
 
-    if search and isinstance(q, str) and q.strip() and not query_words:
-        out = {"items": [], "total": 0}
+    if search and not query_words:
+        out: dict = {"items": [], "total": 0}
         if facets:
             out["facets"] = {f: [] for f in facets}
+        if spec.get("geo") and "near" in values:
+            out["hits"] = []
         return out
 
     word_hits: dict[int, tuple[float, list[str]]] = {}
     word_rows = []
     for index, row in enumerate(rows):
-        if query_words:
+        if search:
             found = search.match(row, query_words)
             if found is None:
                 continue
@@ -565,11 +615,7 @@ def answer(spec: dict, rows: list[dict], values: dict, corpus: tuple[set[str], s
     scored = []
     for index, row in matched:
         score, fields = word_hits.get(index, (0.0, []))
-        distance = None
-        if near is not None:
-            lat_field, lng_field = spec["geo"]
-            distance = distance_m(near[0], near[1], float(row[lat_field]), float(row[lng_field]))
-        scored.append((row, score, distance, fields))
+        scored.append((row, score, _away(row, spec.get("geo"), near), fields))
 
     ordered = _order(spec, values.get("sort"), scored)
     total = len(ordered)
@@ -579,20 +625,14 @@ def answer(spec: dict, rows: list[dict], values: dict, corpus: tuple[set[str], s
     else:
         page = _order(spec, None, scored)[:1]
 
-    out: dict = {"items": [row for row, _, _, _ in page], "total": total}
+    out = {"items": [row for row, _, _, _ in page], "total": total}
     if facets:
         out["facets"] = {}
         for field in facets:
             others = [c for c in applied if field not in c["fields"]]
             out["facets"][field] = _facet_counts([r for _, r in word_rows if _passes(r, others, values)], field)
     if query_words or near is not None:
-        hits = []
-        for _, _, distance, fields in page:
-            hit: dict = {"matchedIn": fields}
-            if distance is not None:
-                hit["distance"] = distance
-            hits.append(hit)
-        out["hits"] = hits
+        out["hits"] = [_hit(fields, distance) for _, _, distance, fields in page]
     return out
 
 
@@ -612,7 +652,6 @@ def run(spec: dict, rows: list[dict], query: dict[str, list[str]]) -> tuple[int,
     try:
         values = parse_params(spec, query)
     except QueryRefusal as refusal:
-        refusal.query = spec["name"]
         return 400, refusal.body()
     return 200, answer(spec, rows, values)
 
@@ -668,10 +707,9 @@ def run_store(spec: dict, store, query: dict[str, list[str]]) -> tuple[int, dict
     sorts, `order` as [(field, descending, kind)]; None when it cannot sort that order.
     Optional `store.facets({field: filters})` -> {field: {value: rows holding it}}, each row
     counted once and only string values; None when it cannot count one of them.
-    Optional `store.nearest(filters, (lat, lng), point, offset, limit)` -> (rows, total): every
-    row whose store distance lies within NEAR_MARGIN_M of the (offset + limit)-th nearest, no row
-    when offset passes the total. With it `store.unplaced(filters, (lat, lng))` -> whether a row
-    the filters admit lacks a point the store can read.
+    Optional `store.nearest(filters, (lat, lng), point, offset, limit, fields)` -> (rows, total): these
+    fields of every row whose store distance lies within NEAR_MARGIN_M of the (offset + limit)-th nearest, a row
+    without a point behind all others, no row when offset passes the total.
     A store with `slim = True` takes `fields=` in `find`, so a list that reads every row
     (facets, a distance) loads only the fields the answer reads, then the page's full rows.
     Optional `store.candidates(words, filters, fields)` -> what `find(words, filters, fields)` reads,
@@ -680,7 +718,6 @@ def run_store(spec: dict, store, query: dict[str, list[str]]) -> tuple[int, dict
     try:
         values = parse_params(spec, query)
     except QueryRefusal as refusal:
-        refusal.query = spec["name"]
         return 400, refusal.body()
     q = values.get("q") if spec.get("search") else None
     groups = None
@@ -732,14 +769,14 @@ def _still_hit(spec: dict, values: dict, corpus):
     key = spec.get("key", "id")
     q = values.get("q") if spec.get("search") else None
     search = _searcher(spec, [], corpus) if isinstance(q, str) and q.strip() else None
-    query_words = search.query_words(q) if search else []
+    query_words = search.query_words(str(q)) if search else []
 
     def test(row: dict) -> bool:
         if lookup and lookup in values and row.get(key) != values[lookup]:
             return False
         if not _passes(row, applied, values):
             return False
-        return not query_words or search.match(row, query_words) is not None
+        return search is None or search.match(row, query_words) is not None
 
     return test
 
@@ -808,7 +845,6 @@ def _store_answer(spec: dict, store, values: dict) -> dict | None:
     if (facets and not hasattr(store, "facets")) or (near is not None and not hasattr(store, "nearest")):
         return None
     kinds = spec.get("fields") or {}
-    key = spec.get("key", "id")
     # without words every score is 0, and without a point every distance is missing: neither sorts
     parts = [p for p in (values.get("sort") or "").split(",") if p]
     parts = [p for p in parts if p.lstrip("-") != "relevance" and not (near is None and p.lstrip("-") == "distance")]
@@ -818,8 +854,6 @@ def _store_answer(spec: dict, store, values: dict) -> dict | None:
     ranked = near is not None and bool(parts) and parts[0] == "distance"
     if any(p.lstrip("-") == "distance" for p in parts[1 if ranked else 0:]):
         return None
-    if near is not None and store.unplaced(filters, tuple(spec["geo"])):
-        return None  # the runtime fails on a row without a point, so it answers that itself
     counting = None
     if facets:
         groups = {
@@ -827,18 +861,15 @@ def _store_answer(spec: dict, store, values: dict) -> dict | None:
         }
         counting = _READS.submit(store.facets, groups)
     if ranked:
-        found = store.nearest(filters, tuple(spec["geo"]), near, offset, size)
+        found = store.nearest(filters, tuple(spec["geo"]), near, offset, size, _fields_read(spec, values))
     else:
-        order = [(p.lstrip("-"), p.startswith("-")) for p in parts] + [(key, False)]
+        order = [(p.lstrip("-"), p.startswith("-")) for p in parts]
         found = store.page(filters, [(name, descending, kinds.get(name, "text")) for name, descending in order], offset, size)
     if found is None:
         return None
     rows, total = found
-    if near is not None:
-        lat, lng = spec["geo"]
-        scored = [(row, 0.0, distance_m(near[0], near[1], float(row[lat]), float(row[lng])), []) for row in rows]
-    else:
-        scored = [(row, 0.0, None, []) for row in rows]
+    no_words: list[str] = []
+    scored = [(row, 0.0, _away(row, spec.get("geo"), near), no_words) for row in rows]
     page = _order(spec, values.get("sort"), scored)[offset:offset + size] if ranked else scored
     out: dict = {"items": [row for row, _, _, _ in page], "total": total}
     if counting is not None:
@@ -850,5 +881,5 @@ def _store_answer(spec: dict, store, values: dict) -> dict | None:
             for field in facets
         }
     if near is not None:
-        out["hits"] = [{"matchedIn": [], "distance": distance} for _, _, distance, _ in page]
-    return out
+        out["hits"] = [_hit(fields, distance) for _, _, distance, fields in page]
+    return _whole_page(spec, store, out, values) if ranked else out

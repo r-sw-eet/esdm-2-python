@@ -2,7 +2,7 @@
 # Both conformance levels for this repo's targets: C4 (golden replay, scripts/conformance_c4.py) per app, then
 # level 2 (load conformance, `esdm-bench conform` from ../esdm-bench) per target and app.
 #
-#   scripts/conformance-full.sh                    # todo directory search library
+#   scripts/conformance-full.sh                    # todo directory search library external-systems
 #   scripts/conformance-full.sh library search     # only these apps
 #   L2_ONLY=1 scripts/conformance-full.sh library  # skip C4
 #
@@ -13,7 +13,7 @@ REPO="$(pwd)"
 BENCH="${ESDM_BENCH:-$REPO/../esdm-bench}"
 TARGETS=(python python-esdb)
 APPS=("$@")
-[ ${#APPS[@]} -gt 0 ] || APPS=(todo directory search library)
+[ ${#APPS[@]} -gt 0 ] || APPS=(todo directory search library external-systems)
 fail=0
 
 if [ -z "${L2_ONLY:-}" ]; then
@@ -23,7 +23,7 @@ fi
 # Level 2 knows these apps; the others have C4 only.
 l2=()
 for app in "${APPS[@]}"; do
-  case "$app" in todo|directory|search|library) l2+=("$app") ;; esac
+  case "$app" in todo|directory|search|library|external-systems) l2+=("$app") ;; esac
 done
 if [ ${#l2[@]} -gt 0 ]; then
   [ -x "$BENCH/target/release/esdm-bench" ] || (cd "$BENCH" && cargo build --release) || exit 2

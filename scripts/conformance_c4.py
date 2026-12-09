@@ -8,9 +8,11 @@ Usage: scripts/conformance_c4.py <app> [--keep] [--skip-gen] [--only <target>] [
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import hmac
 import json
+import os
 import re
 import shlex
 import shutil
@@ -19,14 +21,16 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from fnmatch import fnmatch
 from pathlib import Path
 
 import yaml
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from conformance_rules import canonical, capture, compare, normalize, rows_of  # noqa: E402
+
 REPO = Path(__file__).resolve().parent.parent
 WS = REPO.parent
-EXT = WS / "esdm-extensions" / "conformance"
+EXT = Path(os.environ.get("C4_DIR") or WS / "esdm-extensions" / "conformance")
 WORK = REPO / ".c4work"
 
 TARGETS = {
@@ -34,6 +38,7 @@ TARGETS = {
     "python-esdb": {"target": "django-eventsourcingdb", "slug": "python-esdb", "port": 18131, "mock": 18135},
 }
 WEBHOOK_SECRET = "c4-webhook-secret"
+OUTBOUND_KEY = "c4-outbound-key"
 MOCK_INTERNAL = 9000
 # The outbound mock (0010 §5): every first call to a path answers 500, later ones 200.
 MOCK_SOURCE = r'''
@@ -41,7 +46,13 @@ import json, sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROUTES = json.loads(sys.argv[1])
+PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 9000
 calls = {}
+
+def split(path):
+    path = path.strip("/")
+    system, _, rest = path.removeprefix("mock/").partition("/")
+    return system, rest
 
 class Mock(BaseHTTPRequestHandler):
     def _answer(self, status, body):
@@ -53,9 +64,9 @@ class Mock(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def do_GET(self):
-        system, _, rest = self.path.strip("/").partition("/")
+        system, rest = split(self.path)
         if rest != "calls":
-            return self._answer(404, {})
+            return self._call()
         seen = [c for c in calls.values() if c["system"] == system]
         last = max(seen, key=lambda c: c["order"]) if seen else None
         self._answer(200, {"capability": last["capability"] if last else None,
@@ -63,9 +74,11 @@ class Mock(BaseHTTPRequestHandler):
 
     def _call(self):
         self.rfile.read(int(self.headers.get("Content-Length") or 0))
-        system, _, rest = self.path.strip("/").partition("/")
+        system, rest = split(self.path)
         capability = next((r["capability"] for r in ROUTES.get(system, [])
-                           if r["method"] == self.command and r["path"].strip("/") == rest), rest)
+                           if r["method"] == self.command and r["path"].strip("/") == rest), None)
+        if capability is None:
+            return self._answer(404, {})
         entry = calls.setdefault((system, capability), {"system": system, "capability": capability, "attempts": 0})
         entry["attempts"] += 1
         entry["order"] = sum(c["attempts"] for c in calls.values())
@@ -76,11 +89,13 @@ class Mock(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-ThreadingHTTPServer(("0.0.0.0", 9000), Mock).serve_forever()
+ThreadingHTTPServer(("0.0.0.0", PORT), Mock).serve_forever()
 '''
 API_INTERNAL = 8000
 READY_TIMEOUT = 600
 CONVERGE_TIMEOUT = 90
+# equal reads end the wait; an empty list has to stay empty longer, its row may still be on the way
+REPEATS, REPEATS_WHILE_EMPTY = 2, 10
 
 
 def log(msg: str) -> None:
@@ -88,7 +103,6 @@ def log(msg: str) -> None:
 
 
 def sh(cmd, cwd=None, env=None) -> None:
-    import os
     subprocess.run(cmd if isinstance(cmd, list) else shlex.split(cmd), cwd=cwd,
                    env={**os.environ, **(env or {})}, check=True,
                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -121,17 +135,11 @@ def resolve(value, captures):
     return value
 
 
-def canonical(v) -> str:
-    return json.dumps(v, sort_keys=True, default=str)
-
-
-def rows_of(resp):
-    """The rows of a bare list or of a 0008 envelope, as the oracle reads them."""
-    if isinstance(resp, list):
-        return resp
-    if isinstance(resp, dict) and isinstance(resp.get("items"), list):
-        return resp["items"]
-    return []
+def has_rows(step, rows, captures) -> bool:
+    """Enough rows, and one of them with all values of `row_has`."""
+    wanted = resolve(step.get("row_has", {}), captures)
+    return len(rows) >= step.get("min_rows", 1) and (
+        not wanted or any(all(name in row and row[name] == value for name, value in wanted.items()) for row in rows))
 
 
 def run_steps(port, steps):
@@ -143,30 +151,22 @@ def run_steps(port, steps):
             deadline = time.time() + step.get("poll_timeout", 45)
             while True:
                 status, resp = http(port, "GET", resolve(step["get"], captures))
-                ok = len(rows_of(resp)) >= step.get("min_rows", 1)
+                ok = has_rows(step, rows_of(resp), captures)
                 if not step.get("poll") or ok:
                     break
                 if time.time() > deadline:
                     stalled.append(step["name"])
                     log(f"FAIL: step {step['name']} polled {step.get('poll_timeout', 45)}s for "
-                        f"{step.get('min_rows', 1)} rows and saw {len(rows_of(resp))}")
+                        f"{step.get('min_rows', 1)} rows{' with ' + json.dumps(step['row_has']) if 'row_has' in step else ''} "
+                        f"and saw {len(rows_of(resp))}")
                     break
                 time.sleep(1.0)
-            if "capture" in step and rows_of(resp):
-                field = step.get("capture_field", "id")
-                rows = sorted((r for r in rows_of(resp) if isinstance(r, dict)), key=canonical)
-                fresh = [r for r in rows if r.get(field) not in captures.values()]
-                val = (fresh or rows)[0].get(field)
-                if isinstance(val, str):
-                    captures[step["capture"]] = val
+            captures = capture(captures, step, resp)
             out.append({"step": step["name"], "endpoint": f"GET {step['get']}", "status": status, "body": resp})
             continue
         body = resolve(step.get("body"), captures)
         status, resp = http(port, "POST", step["post"], body)
-        # a create step without `capture` is masked under its own name, as the oracle does
-        if isinstance(resp, dict) and isinstance(resp.get("id"), str):
-            if "capture" in step or resp["id"] not in captures.values():
-                captures[step.get("capture", step["name"])] = resp["id"]
+        captures = capture(captures, step, resp)
         out.append({"step": step["name"], "endpoint": f"POST {step['post']}", "status": status, "body": resp})
     return out, captures, stalled
 
@@ -176,7 +176,7 @@ def read_checkpoints(port, checkpoints, captures, mock_port=None):
     for cp in checkpoints:
         path = resolve(cp["get"], captures)
         if path.startswith("mock/") and mock_port is not None:
-            status, resp = http(mock_port, "GET", path[len("mock/"):])
+            status, resp = http(mock_port, "GET", path)
         else:
             status, resp = http(port, "GET", path)
         out.append({"checkpoint": cp["name"], "endpoint": f"GET {cp['get']}", "status": status, "body": resp})
@@ -238,27 +238,26 @@ def run_sequential(port, scenario, captures, mock_port):
     return out, misses
 
 
+def _is_empty_list(body) -> bool:
+    return (isinstance(body, list) or isinstance(body, dict) and isinstance(body.get("items"), list)) and not rows_of(body)
+
+
 def converge(port, checkpoints, captures, mock_port=None):
-    """The checkpoints once three reads a second apart agree; None when they never settle."""
-    stable, last, deadline = 0, None, time.time() + CONVERGE_TIMEOUT
+    """The checkpoints once they settle; None when they never do."""
+    repeats, last, deadline = 0, None, time.time() + CONVERGE_TIMEOUT
     while time.time() < deadline:
-        snap = canonical(read_checkpoints(port, checkpoints, captures, mock_port))
-        if snap == last:
-            stable += 1
-            if stable >= 2:
-                return read_checkpoints(port, checkpoints, captures, mock_port)
-        else:
-            stable, last = 0, snap
+        records = read_checkpoints(port, checkpoints, captures, mock_port)
+        snap = canonical(records)
+        repeats, last = (repeats + 1 if snap == last else 0), snap
+        if repeats >= (REPEATS_WHILE_EMPTY if any(_is_empty_list(r["body"]) for r in records) else REPEATS):
+            return records
         time.sleep(1.0)
     log(f"FAIL: checkpoints did not stabilize in {CONVERGE_TIMEOUT}s")
     return None
 
 
-# 0008 §7: `items` of a query that declares no `sort` are a set, so they are compared sorted.
-UNSORTED: set[str] = set()
-
-
 def load_unsorted(model_dir: Path) -> set[str]:
+    """The queries that declare no `sort`: their `items` are a set, compared sorted (0008)."""
     out = set()
     for path in sorted(model_dir.glob("*.y*ml")):
         for doc in yaml.safe_load_all(path.read_text()):
@@ -269,87 +268,17 @@ def load_unsorted(model_dir: Path) -> set[str]:
     return out
 
 
-def set_items(endpoint, body):
-    path = endpoint.split(" ", 1)[-1].split("?")[0]
-    if isinstance(body, dict) and isinstance(body.get("items"), list) and path in UNSORTED:
-        return {**body, "items": sorted(body["items"], key=canonical)}
-    return body
+def normalize_all(steps, checkpoints, captures, unsorted):
+    def one(record):
+        path = record["endpoint"].split(" ", 1)[-1].split("?")[0]
+        return {**record, "body": normalize(record["endpoint"], path not in unsorted, captures, record["body"])}
+
+    return {"steps": [one(r) for r in steps], "checkpoints": [one(r) for r in checkpoints]}
 
 
-SNAKE = re.compile(r"_([a-z0-9])")
-camel = lambda s: SNAKE.sub(lambda m: m.group(1).upper(), s)
-canon_event = lambda n: n.split(".")[-1].replace("_", "-").lower()
-
-
-def normalize(value, idmap):
-    if isinstance(value, str):
-        return idmap.get(value, value)
-    if isinstance(value, dict):
-        return {camel(k): normalize(v, idmap) for k, v in value.items()}
-    if isinstance(value, list):
-        return [normalize(v, idmap) for v in value]
-    return value
-
-
-def normalize_all(steps, checkpoints, captures):
-    idmap = {v: f"«{k}»" for k, v in captures.items()}
-    nsteps = []
-    for o in steps:
-        body = set_items(o["endpoint"], normalize(o["body"], idmap))
-        if isinstance(body, list):
-            body = sorted(body, key=canonical)
-        nsteps.append({**o, "body": body})
-    ncps = []
-    for o in checkpoints:
-        body = o["body"]
-        if o["checkpoint"] == "events" or o["endpoint"] == "GET _dev/events":
-            body = [{"aggregate": str(r.get("aggregate", "")).lower(),
-                     "aggregateId": idmap.get(r.get("aggregate_id"), r.get("aggregate_id")),
-                     "event": canon_event(str(r.get("event", ""))),
-                     "playhead": r.get("playhead"),
-                     "payload": normalize(r.get("payload"), idmap)}
-                    for r in (body if isinstance(body, list) else [])]
-        else:
-            body = set_items(o["endpoint"], normalize(body, idmap))
-            if isinstance(body, list):
-                body = sorted(body, key=canonical)
-        ncps.append({**o, "body": body})
-    return {"steps": nsteps, "checkpoints": ncps}
-
-
-def flatten(prefix, value):
-    if isinstance(value, dict):
-        out = {}
-        for k, v in value.items():
-            out.update(flatten(f"{prefix}.{k}" if prefix else k, v))
-        return out or {prefix: {}}
-    if isinstance(value, list):
-        out = {}
-        for i, v in enumerate(value):
-            out.update(flatten(f"{prefix}[{i}]", v))
-        return out or {prefix: []}
-    return {prefix: value}
-
-
-def compare(mine, golden, registry, target):
-    failures, accepted = [], []
-    for kind in ("steps", "checkpoints"):
-        name_key = "step" if kind == "steps" else "checkpoint"
-        for i, g in enumerate(golden[kind]):
-            m = mine[kind][i] if i < len(mine[kind]) else {"status": None, "body": None}
-            endpoint = f"{g['endpoint']}#{g[name_key]}"
-            fg = flatten("", {"status": g["status"], "body": g["body"]})
-            fm = flatten("", {"status": m["status"], "body": m["body"]})
-            for field in sorted(set(fg) | set(fm)):
-                a, b = fg.get(field, "<absent>"), fm.get(field, "<absent>")
-                if a == b:
-                    continue
-                entry = {"endpoint": endpoint, "field": field, "golden": a, "got": b}
-                reg = next((r for r in registry
-                            if ("targets" not in r or target in r["targets"])
-                            and fnmatch(endpoint, r["endpoint"]) and fnmatch(field, r["field"])), None)
-                (accepted if reg else failures).append(entry)
-    return failures, accepted
+def observations(run) -> list[dict]:
+    return [{"kind": kind, "key": f"{record['endpoint']}#{record[kind]}", "status": record["status"], "body": record["body"]}
+            for kind in ("step", "checkpoint") for record in run[kind + "s"]]
 
 
 def outbound_routes(scenario) -> dict:
@@ -382,6 +311,8 @@ def mock_env(scenario) -> dict:
         declared = re.fullmatch(r"\$\{([A-Z0-9_]+)\}", str(doc.get("base-url", "")))
         if declared:
             env[declared.group(1)] = url
+        if (doc.get("auth") or {}).get("env"):
+            env[doc["auth"]["env"]] = OUTBOUND_KEY
     for doc_path in sorted((WS / wiring / "inbound").glob("*.yaml")):
         doc = yaml.safe_load(doc_path.read_text()) or {}
         for route in (doc.get("routes") or {}).values():
@@ -390,8 +321,38 @@ def mock_env(scenario) -> dict:
     return env
 
 
+def merged_compose(folder: Path, project: str) -> dict:
+    """Both compose files of an app as `docker compose` merges them, with every variable filled in."""
+    out = subprocess.run(["docker", "compose", "-p", project, "-f", str(folder / "compose.yaml"), "-f", str(folder / "compose.override.yaml"),
+                          "config", "--format", "json"], capture_output=True, text=True)
+    if out.returncode != 0:
+        raise RuntimeError(f"docker compose config: {out.stderr}")
+    return json.loads(out.stdout)
+
+
+def run_compose(emitted: dict, api_port: int, mock_port: int, scenario: dict, mock_file: Path) -> dict:
+    """The compose file a run boots: of the app only the api has a port, and both roles call the mock."""
+    compose = copy.deepcopy(emitted)
+    for name, service in compose["services"].items():
+        if name == "api":
+            service["ports"] = [f"127.0.0.1:{api_port}:{API_INTERNAL}"]
+        else:
+            service.pop("ports", None)
+    if not scenario.get("wiring"):
+        return compose
+    # outbound calls run in the worker, inbound tokens are checked in the api
+    for role in ("api", "worker"):
+        compose["services"][role]["environment"] |= mock_env(scenario)
+    compose["services"]["mock"] = {
+        "image": "python:3.12-alpine",
+        "command": ["python", "/c4/c4mock.py", json.dumps(outbound_routes(scenario))],
+        "volumes": [f"{mock_file}:/c4/c4mock.py:ro"],
+        "ports": [f"127.0.0.1:{mock_port}:{MOCK_INTERNAL}"],
+    }
+    return compose
+
+
 def main() -> int:
-    global UNSORTED
     ap = argparse.ArgumentParser()
     ap.add_argument("app")
     ap.add_argument("--keep", action="store_true")
@@ -405,9 +366,12 @@ def main() -> int:
     scenario = yaml.safe_load((EXT / "scenarios" / f"{args.app}.yaml").read_text())
     registry = (yaml.safe_load((EXT / "registry.yaml").read_text()) or {}).get("divergences") or []
     golden_path = EXT / "golden" / f"{args.app}.observations.json"
-    golden = json.loads(golden_path.read_text()) if golden_path.exists() else None
+    if not golden_path.exists():
+        log(f"FAIL no golden file {golden_path}: nothing to compare with")
+        return 1
+    golden = observations(json.loads(golden_path.read_text()))
     model = WS / scenario["model"]
-    UNSORTED = load_unsorted(model)
+    unsorted = load_unsorted(model)
     sequential = any("post" in cp for cp in scenario["checkpoints"])
     routes = outbound_routes(scenario)
 
@@ -418,6 +382,7 @@ def main() -> int:
             continue
         appdir = WORK / args.app / tname
         stack = appdir / "generated" / tcfg["slug"]
+        run_file = stack / "compose.c4.yaml"
         project = f"{args.stack_prefix}{args.app}-{tname}"
         offset = list(TARGETS).index(tname)
         port = args.port_base + offset if args.port_base else tcfg["port"]
@@ -434,32 +399,18 @@ def main() -> int:
                 wiring += f" --server {args.server}"
             sh(f"{shlex.quote(sys.executable)} -m esdm2python.cli generate {appdir} -t {tcfg['target']} -m {model} -o {appdir}/generated{wiring}",
                cwd=REPO, env={"PYTHONPATH": str(REPO / "src")})
-            doc = yaml.safe_load((stack / "compose.yaml").read_text())
-            env = mock_env(scenario)
-            for name, svc in doc.get("services", {}).items():
-                if name == "api":
-                    svc["ports"] = [f"127.0.0.1:{port}:{API_INTERNAL}"]
-                else:
-                    svc.pop("ports", None)
-                if env and isinstance(svc.get("environment"), dict) and name in ("api", "worker"):
-                    svc["environment"].update(env)
-            if routes:
-                (stack / "c4mock.py").write_text(MOCK_SOURCE)
-                doc["services"]["mock"] = {
-                    "image": "python:3.12-alpine",
-                    "command": ["python", "/c4/c4mock.py", json.dumps(routes)],
-                    "volumes": [f"{stack / 'c4mock.py'}:/c4/c4mock.py:ro"],
-                    "ports": [f"127.0.0.1:{mock_port}:{MOCK_INTERNAL}"],
-                }
-            (stack / "compose.yaml").write_text(yaml.safe_dump(doc, sort_keys=False))
+            (stack / "c4mock.py").write_text(MOCK_SOURCE)
+            compose = run_compose(merged_compose(stack, project), port, mock, scenario, stack / "c4mock.py")
+            run_file.write_text(yaml.safe_dump(compose, sort_keys=False))
 
         try:
             log(f"{tname}: booting on :{port}")
-            sh(["docker", "compose", "-p", project, "-f", str(stack / "compose.yaml"), "up", "-d", "--build", "--quiet-pull"])
+            sh(["docker", "compose", "-p", project, "-f", str(run_file), "down", "-v", "--remove-orphans"])
+            sh(["docker", "compose", "-p", project, "-f", str(run_file), "up", "-d", "--build", "--quiet-pull"])
             deadline = time.time() + READY_TIMEOUT
             while time.time() < deadline:
                 try:
-                    if http(port, "GET", "_dev/catalog")[0] == 200:
+                    if http(port, "GET", "health/ready")[0] == 200:
                         break
                 except Exception:
                     pass
@@ -477,25 +428,20 @@ def main() -> int:
                 if cps is None:
                     misses.append("checkpoints never became stable")
                     cps = read_checkpoints(port, scenario["checkpoints"], captures, mock_port)
-            mine = normalize_all(steps, cps, captures)
+            mine = normalize_all(steps, cps, captures, unsorted)
             (appdir / "observations.json").write_text(json.dumps(mine, indent=2, ensure_ascii=False, default=str))
             for name in misses:
                 log(f"{tname}: FAIL {name}")
-            if golden is None:
-                log(f"{tname}: recorded, not compared: no golden (observations in {appdir / 'observations.json'})")
-                exit_code |= 1 if misses else 0
-                continue
-            failures, accepted = compare(mine, golden, registry, tname)
-            for d in accepted:
-                log(f"{tname}: registered divergence {d['endpoint']} {d['field']}")
-            for d in failures:
-                log(f"{tname}: FAIL {d['endpoint']} {d['field']}: golden={d['golden']!r} got={d['got']!r}")
-            failed = failures or misses
-            log(f"{tname}: {'PASS' if not failed else f'FAIL ({len(failures)} unregistered divergences)'}")
-            exit_code |= 1 if failed else 0
+            told = compare(golden, observations(mine), registry, tname)
+            for d in told["divergences"]:
+                log(f"{tname}: registered divergence {d['record']} {d['field']}" if d["masked"] else
+                    f"{tname}: FAIL {d['record']} {d['field']}: golden={d['golden']} got={d['got']}")
+            passed = told["passed"] and not misses
+            log(f"{tname}: {'PASS' if passed else 'FAIL'} ({sum(not d['masked'] for d in told['divergences'])} unregistered divergences)")
+            exit_code |= 0 if passed else 1
         finally:
             if not args.keep:
-                sh(["docker", "compose", "-p", project, "-f", str(stack / "compose.yaml"), "down", "-v", "--remove-orphans", "--rmi", "local"])
+                sh(["docker", "compose", "-p", project, "-f", str(run_file), "down", "-v", "--remove-orphans", "--rmi", "local"])
     return exit_code
 
 

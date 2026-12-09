@@ -1,77 +1,65 @@
-"""Proposal 0001 "esdm lint rules this enables": the rule set over a resolved aggregate state machine.
-
-The core `esdm lint` sees raw files only, so the generator runs these on the resolved model.
-"""
+"""The rules of proposal 0001 over a resolved aggregate. `esdm lint` sees raw files only, so the generator
+runs them; the checks of the document itself (E1, E7, E9 for two machines, E10) are in `model.py`."""
 
 from __future__ import annotations
 
-from .model import Aggregate, Model, StateMachine
+from collections.abc import Iterable
+
+from .lifecycle import Lifecycle
+from .model import Aggregate, Findings, StateMachine
 
 
-def state_machine_rule_errors(aggregate: Aggregate, machine: StateMachine) -> list[str]:
-    """Every rule violation as `0001 <severity> <aggregate>: <message>`, errors before warnings."""
-    errors: list[str] = []
-    warnings: list[str] = []
+def _twice(names: Iterable[str]) -> list[str]:
+    names = list(names)
+    return [name for name in dict.fromkeys(names) if names.count(name) > 1]
 
-    def at(severity: str, message: str) -> str:
-        return f"0001 {severity} {aggregate.name}.{aggregate.name}: {message}"
 
-    where = "" if aggregate.bounded_context == "default" else f" in {aggregate.bounded_context}"
-    state_names = [s.name for s in machine.states]
-    event_names = [e.name for e in aggregate.events]
-    command_names = [c.name for c in aggregate.commands]
+def _creates(aggregate: Aggregate, name: str) -> bool:
+    command = aggregate.command(name)
+    return command is not None and command.lifecycle is Lifecycle.CREATE
 
-    if machine.initial not in state_names:
-        errors.append(at("error", f'initial state "{machine.initial}" is not declared{where}'))
 
-    for transition in machine.transitions:
-        if transition.event not in event_names:
-            errors.append(at("error", f'transition "on: {transition.event}" names an event the aggregate does not emit'))
-        if transition.to not in state_names:
-            errors.append(at("error", f'transition "on: {transition.event}" targets undeclared state "{transition.to}"'))
+def findings(aggregate: Aggregate, machine: StateMachine) -> Findings:
+    found = Findings()
 
-    final_states = [s.name for s in machine.states if s.final]
+    def fail(code: str, message: str) -> None:
+        found.errors.append(f'0001 {code}: state machine "{machine.name}": {message}')
+
+    states = [s.name for s in machine.states]
+    finals = [s.name for s in machine.states if s.final]
+    moves = [t.event for t in machine.transitions]
+    for event in [*moves, *machine.neutral]:
+        if aggregate.event(event) is None:
+            fail("E2", f'"{event}" is not an event of "{aggregate.name}"')
     for admit in machine.admits:
-        if admit.command not in command_names:
-            errors.append(at("error", f'admit "{admit.command}" names a command the aggregate does not have'))
-        for start in admit.from_states:
-            if start not in state_names:
-                errors.append(at("error", f'admit "{admit.command}" starts from undeclared state "{start}"'))
-            if start in final_states:
-                errors.append(at("error", f'admit "{admit.command}" starts from final state "{start}"'))
-
-    reachable = {machine.initial, *(t.to for t in machine.transitions)}
-    for state in machine.states:
-        if state.name not in reachable:
-            errors.append(at("error", f'state "{state.name}" is unreachable from "{machine.initial}"'))
-
-    emitted = {event for command in aggregate.commands for event in command.publishes}
-    for event in aggregate.events:
-        if event.name in emitted and not any(t.event == event.name for t in machine.transitions):
-            warnings.append(at("warning", f'event "{event.name}" appears in no transition and is not declared state-neutral'))
-
-    seen: dict[str, int] = {}
+        if aggregate.command(admit.command) is None:
+            fail("E3", f'"{admit.command}" is not a command of "{aggregate.name}"')
+    if machine.initial not in states:
+        fail("E4", f'the initial state "{machine.initial}" is not declared')
     for transition in machine.transitions:
-        seen[transition.to] = seen.get(transition.to, 0) + 1
-    for to, count in seen.items():
-        if count > 1:
-            warnings.append(at("warning", f'{count} unconditional transitions target "{to}"'))
-
-    return errors + warnings
-
-
-def validate(model: Model, strict: bool) -> tuple[list[str], list[str]]:
-    """(errors, warnings) of every aggregate's state machine; `strict` makes every warning an error."""
-    errors: list[str] = []
-    warnings: list[str] = []
-    for aggregate in model.aggregates():
-        if aggregate.state_machine is None:
-            continue
-        for finding in state_machine_rule_errors(aggregate, aggregate.state_machine):
-            if finding.startswith("0001 warning "):
-                warnings.append(finding.removeprefix("0001 warning "))
-            else:
-                errors.append(finding.removeprefix("0001 error "))
-    if strict:
-        return errors + warnings, []
-    return errors, warnings
+        if transition.to not in states:
+            fail("E4", f'the transition on "{transition.event}" leads to the undeclared state "{transition.to}"')
+    for admit in machine.admits:
+        for start in admit.from_states:
+            if start not in states:
+                fail("E4", f'"{admit.command}" starts from the undeclared state "{start}"')
+            # a create has no state before it, so its entry says nothing
+            if start in finals and not _creates(aggregate, admit.command):
+                fail("E5", f'"{admit.command}" starts from the final state "{start}"')
+    reachable = {machine.initial, *(t.to for t in machine.transitions)}
+    for state in states:
+        if state not in reachable:
+            fail("E6", f'no transition leads to the state "{state}"')
+    for event in _twice(moves):
+        fail("E8", f'"{event}" has more than one transition')
+    for event in dict.fromkeys(e for e in machine.neutral if e in moves):
+        fail("E8", f'"{event}" is neutral and has a transition')
+    for command in _twice(a.command for a in machine.admits):
+        fail("E9", f'"{command}" stands under admits more than once')
+    for state in _twice(states):
+        fail("E9", f'the state "{state}" is declared more than once')
+    for declared in aggregate.events:
+        # A creating event without a transition leads to the initial state.
+        if declared.lifecycle is not Lifecycle.CREATE and declared.name not in moves and declared.name not in machine.neutral:
+            found.warnings.append(f'0001 W1: state machine "{machine.name}": "{declared.name}" has no transition and is not neutral')
+    return found

@@ -9,10 +9,9 @@ from pathlib import Path
 
 import pytest
 
-from esdm2python import external as x0010
+from esdm2python import gates
 from esdm2python.adapters.django.adapter import DjangoEventSourcingAdapter
 from esdm2python.adapters.django import DjangoEventSourcingDbAdapter
-from esdm2python.model import create_model, load_directory
 
 EXAMPLES = sorted(p.parent for p in (Path(__file__).resolve().parent.parent / "examples").glob("*/esdmgen.yaml"))
 
@@ -29,9 +28,7 @@ def _local_modules(files: dict[str, str]) -> set[str]:
 @pytest.mark.parametrize("adapter", [DjangoEventSourcingAdapter, DjangoEventSourcingDbAdapter])
 @pytest.mark.parametrize("example", EXAMPLES, ids=lambda p: p.name)
 def test_local_imports_resolve(example, adapter):
-    model = create_model(load_directory(example / "model"))
-    model.outbound, model.inbound, _ = x0010.load_wiring(x0010.wiring_dir(example / "model"))
-    files = adapter().generate(model).files()
+    files = adapter().generate(gates.read(example / "model")).files()
     local = _local_modules(files)
     roots = {m.split(".")[0] for m in local}
     missing = []

@@ -43,7 +43,7 @@ def test_state_machine_transitions_survive_yaml_on_key():
     assert sm.transition_target("task-deleted") == "deleted"
     assert sm.admit_for("rename-task").from_states == ("open",)
     assert sm.admit_for("add-task") is None
-    assert sm.admitting_states() == ("open",)
+    assert sm.admitted_in("add-task") == ("open",)
 
 
 def test_read_models_and_queries():
@@ -69,20 +69,9 @@ def test_policy_parsing():
         "handles": [{"boundedContext": "tasks", "aggregate": "task", "event": "task-deleted"}],
         "emits": [{"boundedContext": "tasks", "aggregate": "task", "command": "rename-task"}],
     })
-    documents.append({
-        "kind": "policy",
-        "name": "not-aggregate-bound",
-        "handles": [{"event": "task-deleted"}],
-        "emits": [{"command": "rename-task"}],
-    })
-    model = create_model(documents)
     assert build().policies == []
-    assert len(model.policies) == 1  # only aggregate-bound handle/emit are supported
-    policy = model.policies[0]
+    (policy,) = create_model(documents).policies
     assert policy.name == "archive-on-delete"
-    assert (policy.handle_context, policy.handle_aggregate, policy.handle_event) == (
-        "tasks", "task", "task-deleted",
-    )
-    assert (policy.emit_context, policy.emit_aggregate, policy.emit_command) == (
-        "tasks", "task", "rename-task",
-    )
+    (handled,), (emitted,) = policy.handles, policy.emits
+    assert (handled.bounded_context, handled.aggregate, handled.event) == ("tasks", "task", "task-deleted")
+    assert (emitted.bounded_context, emitted.aggregate, emitted.command) == ("tasks", "task", "rename-task")

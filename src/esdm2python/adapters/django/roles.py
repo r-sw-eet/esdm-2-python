@@ -9,7 +9,7 @@ from __future__ import annotations
 
 CURSOR = '''"""Cursors (proposal 1001 M7) and statuses (M6) of every subscription: one document per
 subscription in the MongoDB collection `subscriptions`, `{_id, position, state, event_id,
-event_type, error, attempts, since}`. The worker writes it; the api (`GET /health`) and `ops`
+event_type, error, attempts, since, last, skipped}`. The worker writes it; the api (`GET /health`) and `ops`
 read it, so nothing about a subscription lives only in a process's memory."""
 
 from __future__ import annotations
@@ -45,27 +45,21 @@ class MongoStatuses:
         row = _rows().find_one({"_id": sid})
         return None if row is None else _status(row)
 
-    def put(self, sid: str, fields: dict, unset=()) -> None:
-        update: dict = {}
-        if fields:
-            update["$set"] = fields
+    def put(self, sid: str, fields: dict, unset: list[str], over: dict) -> bool:
+        update: dict = {"$set": fields}
         if unset:
             update["$unset"] = {name: "" for name in unset}
-        if update:
-            _rows().update_one({"_id": sid}, update, upsert=True)
+        return _rows().update_one({"_id": sid, **over}, update).matched_count == 1
 
     def rows(self) -> list[dict]:
         return [_status(row) for row in _rows().find({"_id": {"$in": IDS}})]
 
-    def move(self, sid: str, position: int) -> None:
-        save(sid, position)
-
-    def repair(self, sid: str, event_id, fields: dict, position: int | None = None) -> bool:
-        """Clear the halt on `event_id` only while it still stands, with its counts; a skip moves
-        the cursor past it in the same write."""
+    def repair(self, sid: str, event_id, fields: dict, skipped: str | None = None) -> bool:
+        """Clear the halt on `event_id` only while it still stands, with its counts; a skip names the
+        event the worker passes over in the same write, and does not move the cursor."""
         update: dict = {"$set": fields, "$unset": {"failures": ""}}
-        if position is not None:
-            update["$max"] = {"position": position}
+        if skipped is not None:
+            update["$addToSet"] = {"skipped": skipped}
         return _rows().update_one({"_id": sid, "state": "halted", "event_id": event_id}, update).matched_count == 1
 
 
@@ -78,17 +72,53 @@ def load(sid: str) -> int | None:
     return None if row is None or row.get("position") is None else int(row["position"])
 
 
-def save(sid: str, at: int) -> None:
-    """Move the cursor to `at`; it never moves back."""
-    _rows().update_one({"_id": sid}, {"$max": {"position": int(at)}}, upsert=True)
+def resume(sid: str) -> dict:
+    """Where a feed starts: its `position`, the `last` event that proves the store is the same one, and
+    the `skipped` events it passes over."""
+    row = _rows().find_one({"_id": sid}) or {}
+    at = row.get("position")
+    return {"position": None if at is None else int(at), "last": row.get("last"), "skipped": row.get("skipped") or []}
+
+
+def save(sid: str, at: int, last: dict | None = None, passed=()) -> None:
+    """Move the cursor to `at`, its event with it; it never moves back. The skipped events it has passed
+    are forgotten."""
+    update: dict = {"$set": {"position": int(at), **({} if last is None else {"last": last})}}
+    if passed:
+        update["$pull"] = {"skipped": {"$in": list(passed)}}
+    _rows().update_one({"_id": sid, "$or": [{"position": {"$lt": int(at)}}, {"position": None}]}, update)
+
+
+def check_store(sid: str, position: int | None, last: dict | None) -> None:
+    """Raises when the event store is not the one the cursor comes from (a backup older than the read
+    store, another store): its new events would lie where the subscription has been, and none be handled."""
+    if position is None:
+        return
+    newest = store.newest()
+    at = -1 if newest is None else newest
+    if at < position:
+        raise rule.Misconfigured(f"{rule.OTHER_STORE}: {sid} is at {position}, and the newest event is "
+                                 f"{'none' if newest is None else newest}")
+    if last is not None and store.hash_at(int(last["id"])) != last["hash"]:
+        raise rule.Misconfigured(f"{rule.OTHER_STORE}: {sid} has read another event {last['id']}")
+
+
+def check_stores() -> None:
+    """At boot, before any feed runs."""
+    for sid in IDS:
+        start = resume(sid)
+        check_store(sid, start["position"], start["last"])
 
 
 def carry_over(old: str, new: str) -> bool:
     """Give `new` the cursor `old` had and drop `old`. False when `old` has none."""
     row = _rows().find_one({"_id": old})
-    if row is None or row.get("position") is None:
+    if row is None:
         return False
-    save(new, int(row["position"]))
+    at = row.get("position")
+    start = {"$setOnInsert": rule.running() | {"position": None}} if at is None else {
+        "$max": {"position": int(at)}, "$setOnInsert": rule.running()}
+    _rows().update_one({"_id": new}, start, upsert=True)
     _rows().delete_one({"_id": old})
     return True
 
@@ -107,11 +137,18 @@ def ensure() -> None:
             continue
         if sid in AT_END:
             head = store.head() if head is None else head
-        at = head if sid in AT_END and head is not None and head >= 0 else None
+        at = head if sid in AT_END else None
         try:
-            _rows().update_one({"_id": sid, "position": {"$exists": False}}, {"$set": {"position": at}}, upsert=True)
+            _rows().update_one({"_id": sid, "position": {"$exists": False}},
+                               {"$set": {"position": at}, "$setOnInsert": rule.running()},
+                               upsert=True)
         except DuplicateKeyError:  # another process set it first
             pass
+
+
+def started() -> bool:
+    """Every subscription knows where it starts."""
+    return _rows().count_documents({"_id": {"$in": IDS}, "position": {"$exists": True}}) == len(IDS)
 
 
 def statuses() -> list[dict]:
@@ -133,6 +170,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import logging
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Callable
@@ -142,8 +180,27 @@ from shared import subscriptions as rule
 from shared.events import Fed
 
 log = logging.getLogger("subscriptions")
-# seconds a halted subscription waits between two looks at its status
+# how often a halted subscription looks whether `ops retry` or `ops skip` released it
 RELEASE_POLL_MS = 1000
+# events and requests in work may finish for this long when the process stops; compose.yaml gives it 15 s
+STOP_DEADLINE_MS = 8000
+_RUNNERS: dict[str, keyed.Runner] = {}
+
+
+def reached(sid: str) -> int | None:
+    """Every event up to here is handled by this process, or was before it started."""
+    runner = _RUNNERS.get(sid)
+    return None if runner is None else runner.reached
+
+
+def stop(deadline: float) -> None:
+    """With STOPPING set: nothing new starts, what runs may finish up to the deadline (a monotonic time),
+    then every cursor is saved over what is done."""
+    runners = list(_RUNNERS.values())
+    for runner in runners:
+        runner.end()
+    for runner in runners:
+        runner.drain(deadline)
 
 
 @dataclass(frozen=True)
@@ -155,12 +212,13 @@ class Subscription:
 
 
 async def run(subscription: Subscription) -> None:
-    """Run one subscription for as long as the worker lives."""
+    """Run one subscription until the worker stops."""
     pool = ThreadPoolExecutor(max_workers=keyed.IN_FLIGHT, thread_name_prefix=subscription.id)
     attempt = 0
-    while True:
+    while not rule.STOPPING.is_set():
         try:
             started = await asyncio.to_thread(cursor.REGISTRY.register, subscription.id)
+            start = await asyncio.to_thread(cursor.resume, subscription.id)
         except Exception as error:  # the status store is away: wait for it like for a read
             attempt += 1
             log.warning("subscription %s: status store not reachable (%s)", subscription.id, rule.describe(error))
@@ -168,8 +226,20 @@ async def run(subscription: Subscription) -> None:
             continue
         attempt = 0
         if started:
-            await _feed(subscription, pool)
-        await _resumed(subscription.id)
+            await _feed(subscription, pool, start)
+        if not rule.STOPPING.is_set():
+            await _resumed(subscription.id)
+    await asyncio.Event().wait()  # the process is about to end: a feed that returned would look like one that died
+
+
+def watch_standstills() -> None:
+    """On a thread of its own: it waits for nothing the events it watches may hold."""
+    while True:
+        time.sleep(keyed.SAVE_EVERY_MS / 1000)
+        try:
+            cursor.REGISTRY.standstills()
+        except Exception as error:
+            log.warning("the look for standstills failed (%s)", rule.describe(error))
 
 
 async def _resumed(sid: str) -> None:
@@ -182,85 +252,101 @@ async def _resumed(sid: str) -> None:
         await asyncio.sleep(RELEASE_POLL_MS / 1000)
 
 
-async def _feed(subscription: Subscription, pool: ThreadPoolExecutor) -> None:
-    """Read and hand on until the subscription halts. A lane that halts while the feed is quiet
-    ends the read at once, so a repair is seen within RELEASE_POLL_MS, not at the next event."""
-    runner = keyed.Runner(functools.partial(cursor.save, subscription.id), pool)
-    reader = asyncio.ensure_future(_read(subscription, runner))
+async def _feed(subscription: Subscription, pool: ThreadPoolExecutor, start: dict) -> None:
+    """Read and hand on until the subscription halts or the worker stops; an end in a lane ends the read at once."""
+    sid, loop, ended = subscription.id, asyncio.get_running_loop(), asyncio.Event()
+
+    def on_end() -> None:
+        cursor.REGISTRY.end(sid)
+        loop.call_soon_threadsafe(ended.set)
+
+    runner = keyed.Runner(functools.partial(cursor.save, sid), pool, start=start["position"], last=start["last"],
+                          skipped=start["skipped"], on_end=on_end)
+    _RUNNERS[sid] = runner
+    if rule.STOPPING.is_set():
+        runner.end()
+    reader, over = asyncio.ensure_future(_read(subscription, runner)), asyncio.ensure_future(ended.wait())
     try:
-        while not reader.done():
-            await asyncio.wait({reader}, timeout=RELEASE_POLL_MS / 1000)
-            if runner.halted and not reader.done():
-                reader.cancel()
-        await reader
-    except asyncio.CancelledError:
-        if not runner.halted or not reader.cancelled():
-            raise
+        await asyncio.wait({reader, over}, return_when=asyncio.FIRST_COMPLETED)
+        if reader.done():
+            reader.result()
     finally:
-        if not reader.done():  # the worker stops: the read stops with it
-            reader.cancel()
+        runner.end()
+        for task in (reader, over):
+            task.cancel()
+    await asyncio.wait({reader})
+    if rule.STOPPING.is_set():  # `stop` waits for the lanes
+        return
     await asyncio.to_thread(runner.drain)
+    if runner.broken is not None:
+        raise runner.broken
 
 
 async def _read(subscription: Subscription, runner: keyed.Runner) -> None:
-    sid = subscription.id
-    counted: list = []
-    attempt = 0
-    failing, failed_at = False, None  # a feed without a cursor yet fails at None
+    sid, after = subscription.id, runner.reached
+    tries, failed_at = 0, None
     while True:
-        after = runner.reached
         try:
-            if after is None:
-                after = await asyncio.to_thread(cursor.load, sid)
+            await asyncio.to_thread(cursor.check_store, sid, after, runner.window.last)
             # the store yields only after a read went through: the feed is open again
             async for item in store.observe(after, subscription.types):
-                if failing:
-                    await asyncio.to_thread(cursor.REGISTRY.read_passed, sid, failed_at)
-                    failing, failed_at, counted, attempt = False, None, [], 0
+                if tries:
+                    await asyncio.to_thread(cursor.REGISTRY.passed, sid, rule.read_after(failed_at))
+                    tries = 0
                 if not isinstance(item, Fed):
+                    await asyncio.to_thread(cursor.REGISTRY.connected, sid)
                     continue
-                if not await _offer(subscription, runner, item.event):
+                if not await _take(subscription, runner, item):
                     return
+                after = item.position
             raise ConnectionError("the event stream ended")
         except Exception as error:
-            await asyncio.to_thread(runner.drain)
-            if runner.halted:
+            if runner.ended:
                 return
-            if not failing:
-                failing, failed_at = True, after
-            attempt += 1
-            if not await asyncio.to_thread(cursor.REGISTRY.read_or_halt, sid, failed_at, error, attempt, counted):
+            if not tries:
+                failed_at = after
+            tries += 1
+            if not await asyncio.to_thread(cursor.REGISTRY.read_or_halt, sid, failed_at, error, tries):
                 return
 
 
-async def _skip(runner: keyed.Runner, position: int) -> bool:
-    taken = runner.skip(position, wait=False)
-    if taken is None:  # WINDOW events behind an open one: wait for room on a thread
-        taken = await asyncio.to_thread(runner.skip, position)
+async def _skip(runner: keyed.Runner, item: Fed, size: int = 0) -> bool:
+    taken = runner.skip(item.position, item.hash, size, wait=False)
+    if taken is None:  # the window is full: wait for room on a thread
+        taken = await asyncio.to_thread(runner.skip, item.position, item.hash, size)
     return taken
 
 
-async def _offer(subscription: Subscription, runner: keyed.Runner, event) -> bool:
-    """Hand one event on; False once the subscription halted."""
-    sid = subscription.id
+async def _take(subscription: Subscription, runner: keyed.Runner, item: Fed) -> bool:
+    """Hand one event on; False once the run of the subscription ended."""
+    sid, event = subscription.id, item.event
+    if event is None or str(item.position) in runner.skipped:
+        return await _skip(runner, item)
     if event.type not in subscription.types:
         log.debug("subscription %s passes over event %s of type %s", sid, event.id, event.type)
-        return await _skip(runner, event.position)
+        return await _skip(runner, item)
+    troubled = False
     try:
         at = subscription.key(event)
-    except Exception as error:  # an undecodable event: the lane key falls under the failure rule
+    except BaseException as failure:  # an undecodable event: the lane key falls under the failure rule
+        if rule.stop_signal(failure):
+            raise
         outcome = await asyncio.to_thread(cursor.REGISTRY.value_or_halt, sid, event.id, event.type,
-                                          functools.partial(subscription.key, event), error)
+                                          functools.partial(subscription.key, event), settle=False, first=failure)
+        if outcome.past:
+            return await _skip(runner, item, item.bytes)
         if not outcome.done:
             return False
-        at = outcome.value
+        at, troubled = outcome.value, outcome.troubled
     if at is keyed.SKIP:
-        return await _skip(runner, event.position)
+        if troubled:
+            await asyncio.to_thread(cursor.REGISTRY.passed, sid, (str(event.id), event.type))
+        return await _skip(runner, item, item.bytes)
     handle = functools.partial(cursor.REGISTRY.handle_or_halt, sid, event.id, event.type,
-                               functools.partial(subscription.handle, event))
-    taken = runner.offer(event.position, at, handle)
-    if taken is None:  # IN_FLIGHT events open: wait for one on a thread
-        taken = await asyncio.to_thread(runner.submit, event.position, at, handle)
+                               functools.partial(subscription.handle, event), troubled)
+    taken = runner.submit(item.position, at, handle, item.hash, item.bytes, wait=False)
+    if taken is None:  # IN_FLIGHT keys in work or the window full: wait for room on a thread
+        taken = await asyncio.to_thread(runner.submit, item.position, at, handle, item.hash, item.bytes)
     return taken
 '''
 
@@ -271,6 +357,7 @@ read every status from the stores."""
 from __future__ import annotations
 
 import datetime as dt
+import logging
 import os
 import socket
 import sys
@@ -281,6 +368,7 @@ from urllib.parse import urlsplit
 
 from shared import cursor, store
 from shared import subscriptions as rule
+from shared.mongo import get_db
 from shared.mongo import probe as probe_readstore
 __PROCESS_IMPORT__
 
@@ -294,11 +382,15 @@ class Role(StrEnum):
 
 ROLES = tuple(Role)
 USAGE, CONFIGURATION_ERROR = 64, 78
+log = logging.getLogger("boot")
 # a store that takes the connection but never answers must not hold a health route past this
 HEALTH_READ_DEADLINE_MS = 2000
 _HEALTH_READS = ThreadPoolExecutor(max_workers=8, thread_name_prefix="health")
 HEARTBEAT = os.environ.get("OPS_HEARTBEAT", "/tmp/esdm-worker.alive")
 HEARTBEAT_STALE_MS = 30_000
+WORKER_BEAT_EVERY_MS = 10_000
+WORKER_BEAT_STALE_MS = 60_000
+UP_SINCE = time.time()
 
 
 def main() -> str:
@@ -336,7 +428,7 @@ def probe_stores() -> None:
     an unreachable store is waited for."""
     for name, host in _hosts():
         if _unknown_host(host):
-            print(f"configuration error: {name}: host {host!r} is unknown", flush=True)
+            log.critical("configuration error: %s: host %r is unknown", name, host)
             sys.exit(CONFIGURATION_ERROR)
     at_boot(_prepared, "eventStore")
     at_boot(probe_readstore, "readStore")
@@ -348,19 +440,23 @@ def _prepared() -> None:
 
 
 def at_boot(step, name: str = "readStore") -> None:
-    """A boot step under the probe rule: a configuration error ends the process with 78, any
-    other error (an outage, a `not primary`, an index build that failed once) is waited out."""
-    attempt = 0
+    """A boot step under the probe rule: a configuration error ends the process with 78, an outage is
+    waited out, and the third other failure ends the process with 1."""
+    attempt = failures = 0
     while True:
         try:
             step()
             return
         except Exception as error:
             if rule.configuration(error):
-                print(f"configuration error: {name}: {rule.describe(error)}", flush=True)
+                log.critical("configuration error: %s: %s", name, rule.describe(error))
                 sys.exit(CONFIGURATION_ERROR)
             attempt += 1
-            print(f"waiting for {name} ({rule.describe(error)})", flush=True)
+            failures += rule.classify(error) != rule.TRANSIENT
+            if failures >= rule.DETERMINISTIC_ATTEMPTS:
+                log.critical("boot failed: %s: %s", name, rule.describe(error))
+                sys.exit(1)
+            log.warning("waiting for %s (%s)", name, rule.describe(error))
             time.sleep(rule.delay(attempt))
 
 
@@ -385,6 +481,23 @@ def within(read):
     return _by(_HEALTH_READS.submit(read), time.monotonic() + HEALTH_READ_DEADLINE_MS / 1000)
 
 
+def beat() -> None:
+    """The worker is alive, by the clock of the read store: the api may run on another machine."""
+    get_db()["heartbeats"].update_one({"_id": "worker"}, {"$currentDate": {"at": True}}, upsert=True)
+
+
+def silent_worker() -> dict | None:
+    """When the newest worker was last heard of, if that is too long ago; without a beat the start of this
+    process counts."""
+    last = next(get_db()["heartbeats"].aggregate([
+        {"$match": {"_id": "worker"}}, {"$project": {"at": 1, "age": {"$subtract": ["$$NOW", "$at"]}}}]), None)
+    at = UP_SINCE if last is None else last["at"].replace(tzinfo=dt.timezone.utc).timestamp()
+    age = (time.time() - UP_SINCE) * 1000 if last is None else last["age"]
+    if age <= WORKER_BEAT_STALE_MS:
+        return None
+    return {"id": "worker", "since": rule.stamp(at), "error": f"no heartbeat for {WORKER_BEAT_STALE_MS // 1000} s"}
+
+
 def halted_processes(cap: int | None = rule.HALTED_LIST_CAP) -> list[dict]:
     """The halted process manager instances, as `haltedProcesses` lists them (1002 §3): at most
     `cap` per manager, None for all."""
@@ -395,10 +508,11 @@ def health_body(probe: bool = True, cap: int | None = rule.HALTED_LIST_CAP) -> d
     """The 1002 §3 body of `GET /health` and `ops status`. With `probe`, every store probe and
     status read runs at once under the health deadline; a read that did not answer reads ERROR."""
     if not probe:
-        return rule.health(cursor.IDS, cursor.rows(), {}, processes=halted_processes(cap))
+        return rule.health(cursor.IDS, cursor.rows(), {}, processes=halted_processes(cap), silent=silent_worker())
     deadline = time.monotonic() + HEALTH_READ_DEADLINE_MS / 1000
     checks = {"eventStore": _HEALTH_READS.submit(store.probe), "readStore": _HEALTH_READS.submit(probe_readstore)}
     rows, processes = _HEALTH_READS.submit(cursor.rows), _HEALTH_READS.submit(halted_processes, cap)
+    silent = _HEALTH_READS.submit(silent_worker)
     status = {}
     for name, future in checks.items():
         try:
@@ -407,11 +521,12 @@ def health_body(probe: bool = True, cap: int | None = rule.HALTED_LIST_CAP) -> d
         except BaseException:
             status[name] = "ERROR"
     try:
-        return rule.health(cursor.IDS, _by(rows, deadline), status, processes=_by(processes, deadline))
+        return rule.health(cursor.IDS, _by(rows, deadline), status, processes=_by(processes, deadline),
+                           silent=_by(silent, deadline))
     except Exception as error:
         body = rule.health(cursor.IDS, [], status)
-        body["status"].update(subscriptions="ERROR", processes="ERROR")
-        body["error"] = rule.describe(error) or "no answer within the health deadline"
+        body["status"].update(subscriptions="ERROR", processes="ERROR", worker="ERROR")
+        log.error("a store gave no answer on /health: %s", rule.describe(error))
         return body
 
 
@@ -431,7 +546,7 @@ def _subscription(sid: str) -> None:
 
 def ops_status() -> tuple[int, dict]:
     body = health_body(probe=False, cap=None)
-    body = {"status": {k: body["status"][k] for k in ("subscriptions", "processes")},
+    body = {"status": {k: body["status"][k] for k in ("subscriptions", "processes", "worker")},
             "subscriptions": cursor.statuses(), **{k: body[k] for k in ("haltedSubscriptions", "haltedProcesses",
                                                                          "degraded")}}
     return (0 if not (body["haltedSubscriptions"] or body["haltedProcesses"] or body["degraded"]) else 1), body
@@ -439,12 +554,18 @@ def ops_status() -> tuple[int, dict]:
 
 def ops_alive() -> tuple[int, dict]:
     try:
-        beat = os.path.getmtime(HEARTBEAT)
-    except OSError:
+        with open(HEARTBEAT) as file:
+            beat = file.read().strip()
+        age = dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(beat)
+    except (OSError, ValueError, TypeError):
         return 1, {"alive": False, "beat": None}
-    alive = (time.time() - beat) * 1000 < HEARTBEAT_STALE_MS
-    stamp = dt.datetime.fromtimestamp(beat, dt.timezone.utc).isoformat()
-    return (0 if alive else 1), {"alive": alive, "beat": stamp}
+    alive = age.total_seconds() * 1000 < HEARTBEAT_STALE_MS
+    return (0 if alive else 1), {"alive": alive, "beat": beat}
+
+
+def ops_verify() -> tuple[int, dict]:
+    report = store.verify()
+    return (0 if report["intact"] else 1), report
 
 
 def _event(row: dict) -> dict:
@@ -480,68 +601,165 @@ def _process(pm: str):
 
 
 def ops_retry_instance(pm: str, instance: str) -> tuple[int, dict]:
-    definition, instances = _process(pm)
-    if instances.load(instance) is None:
-        raise OpsError(2, "UNKNOWN_INSTANCE", f"{pm} has no instance {instance}")
-    halted = engine.retry_instance(instances, instance)
-    if halted is None:
-        raise OpsError(1, "NOT_HALTED", f"instance {instance} of {pm} is not halted")
-    return 0, {"retried": pm, "instance": instance, "inbox": len(instances.parked(instance))}
+    done = _repaired(lambda: _process(pm).retry_instance(instance))
+    return 0, {"retried": pm, "instance": instance, "inbox": done["inbox"]}
 
 
 def ops_skip_instance(pm: str, instance: str, command_id: str) -> tuple[int, dict]:
-    definition, instances = _process(pm)
-    record = instances.load(instance)
-    if record is None:
-        raise OpsError(2, "UNKNOWN_INSTANCE", f"{pm} has no instance {instance}")
-    if engine.halted_entry(record) is None:
-        raise OpsError(1, "NOT_HALTED", f"instance {instance} of {pm} is not halted")
-    halted = engine.skip_instance(instances, instance, command_id)
-    if halted is None:
-        raise OpsError(1, "WRONG_COMMAND", f"instance {instance} of {pm} is halted on neither command nor event {command_id}")
-    rule.log.critical("Process manager %s (%s) skips %s", pm, instance, command_id)
-    return 0, {"skipped": pm, "instance": instance, "command": halted.get("command"), "event": halted.get("event"),
-               "inbox": len(instances.parked(instance))}
+    done = _repaired(lambda: _process(pm).skip_instance(instance, command_id))
+    return 0, {"skipped": pm, "instance": instance, "command": done["command"], "event": done["event"],
+               "inbox": done["inbox"]}
+
+
+def _repaired(repair) -> dict:
+    try:
+        return repair()
+    except Refused as refused:
+        raise OpsError(2 if refused.code == "UNKNOWN_INSTANCE" else 1, refused.code, str(refused)) from None
 '''
 
 # The `_process` and `halted_processes` bodies with and without process managers.
-PROCESS_IMPORT = "from shared import pm_engine as engine\nfrom shared import workers"
-NO_PROCESS_IMPORT = "engine = None"
-PROCESS_LOOKUP = '''definition = next((d for d in workers.PROCESS_MANAGERS if workers.IDS["pm:" + d.name] == pm), None)
-    if definition is None:
+PROCESS_IMPORT = "from shared import workers\nfrom shared.process_engine import Refused"
+PROCESS_LOOKUP = '''manager = next((m for m in workers.PROCESS_MANAGERS if m.id == pm), None)
+    if manager is None:
         raise OpsError(2, "UNKNOWN_PROCESS", f"no process manager {pm}")
-    return definition, workers.InstanceStore(definition.name)'''
+    return manager'''
 NO_PROCESS_LOOKUP = '''raise OpsError(2, "UNKNOWN_PROCESS", f"no process manager {pm}: this app has none")'''
-HALTED_PROCESSES = '''found: list[dict] = []
-    for definition in workers.PROCESS_MANAGERS:
-        found += engine.halted_instances(definition, workers.InstanceStore(definition.name), cap)
-    return found'''
+HALTED_PROCESSES = "return [entry for manager in workers.PROCESS_MANAGERS for entry in manager.halted_instances(cap)]"
 NO_HALTED_PROCESSES = "return []"
+NO_PROCESS_IMPORT = '''
 
-HEALTH = '''"""GET /health and GET /health/subscriptions (proposal 1001 M16): the stores and every
+class Refused(Exception):
+    code = ""'''
+
+HEALTH = '''"""GET /health, /health/ready and /health/subscriptions (proposal 1001 M16): the stores and every
 subscription and process instance, read from the stores only."""
 
 from __future__ import annotations
 
 from django.http import JsonResponse
+from django.views.decorators.http import require_safe
 
-from shared import app, cursor
+from shared import app, cursor, errors, readiness
 from shared import subscriptions as rule
 
 
+@require_safe
 def health(request):
     return JsonResponse(app.health_body())
 
 
+@require_safe
+def health_ready(request):
+    """200 once the app takes commands and answers queries."""
+    if app.within(readiness.is_ready):
+        return JsonResponse({"ready": True})
+    return readiness.starting("the app is not ready yet")
+
+
+@require_safe
 def health_subscriptions(request):
     try:
         found = app.within(cursor.rows)
     except Exception as error:
-        return JsonResponse({"error": "SERVICE_UNAVAILABLE",
-                             "message": "the read store gave no subscription states: "
-                                        + (rule.describe(error) or "no answer within the health deadline"),
-                             "details": {"errorCode": "STORE_UNAVAILABLE"}}, status=503)
+        return errors.answer(request, TimeoutError(rule.describe(error)))
     return JsonResponse(rule.subscriptions(cursor.IDS, found))
+'''
+
+READINESS = '''"""What a request has to wait for after a start: rows of an older release get the fields this one
+sorts and searches by, and every subscription stores where it starts."""
+
+from __future__ import annotations
+
+import logging
+
+from django.http import JsonResponse
+
+from shared import cursor, errors
+from shared.listening import all_up
+__IMPORTS__
+
+# every read model with the subscription that writes it
+READ_MODELS: list = [
+__MODELS__
+]
+PROCESS_MANAGERS: list = __MANAGERS__
+_upgraded = False
+_started = False
+log = logging.getLogger("read_models")
+
+
+def ensure_indexes() -> None:
+    """Both roles make every index before they serve or write."""
+    for _, model in READ_MODELS:
+        model.ensure_indexes()
+    for manager in PROCESS_MANAGERS:
+        manager.ensure_indexes()
+
+
+def upgrade_rows() -> None:
+    """In the worker, before its projections write."""
+    for _, model in READ_MODELS:
+        model.upgrade()
+
+
+def forget_deletes() -> None:
+    """Drops the remembered deletes no event can ask for any more."""
+    for sid, model in READ_MODELS:
+        try:
+            model.forget_deletes(cursor.load(sid))
+        except Exception:
+            log.warning("%s: the deletes were not cleared, the next round tries it again", model.name, exc_info=True)
+
+
+def rows_upgraded() -> bool:
+    """The worker has given every row the fields this release sorts and searches by."""
+    global _upgraded
+    if not _upgraded:
+        _upgraded = all(model.upgraded() for _, model in READ_MODELS)
+    return _upgraded
+
+
+def subscriptions_started() -> bool:
+    """The worker has stored where every subscription starts."""
+    global _started
+    if not _started:
+        _started = cursor.started()
+    return _started
+
+
+def is_ready() -> bool:
+    return all_up() and rows_upgraded() and subscriptions_started()
+
+
+def starting(message: str) -> JsonResponse:
+    body = {"error": "SERVICE_UNAVAILABLE", "message": message, "details": {"errorCode": "STARTING"}}
+    return JsonResponse(body, status=503, headers={"Retry-After": "1"})
+
+
+class Starting:
+    """Middleware: rows without the fields of this release would miss in answers, and a command taken before
+    the subscriptions know where they start would miss the policies that start at the end."""
+
+    def __init__(self, get_response) -> None:
+        self.get_response = get_response
+
+    def __call__(self, request):
+        if request.path.split("/")[1] == "health":
+            return self.get_response(request)
+        try:
+            waiting = self._waiting(request)
+        except Exception as error:
+            return errors.answer(request, error)
+        return starting(waiting) if waiting else self.get_response(request)
+
+    @staticmethod
+    def _waiting(request) -> str | None:
+        if not rows_upgraded():
+            return "the worker has not upgraded the read models yet"
+        if request.method == "POST" and not subscriptions_started():
+            return "the worker has not started its subscriptions yet"
+        return None
 '''
 
 BOOT_COMMAND = '''"""The api role's start: probe every store, then create the read models' indexes (1001 M16)."""
@@ -550,7 +768,7 @@ from __future__ import annotations
 
 from django.core.management.base import BaseCommand
 
-from shared import app
+from shared import app, readiness
 
 
 class Command(BaseCommand):
@@ -559,14 +777,15 @@ class Command(BaseCommand):
     def handle(self, *args, **options):
         app.main()
         app.probe_stores()
-__ENSURE_INDEXES__
+        app.at_boot(readiness.ensure_indexes, "readStore indexes")
         self.stdout.write("stores ready")
 '''
 
 OPS_COMMAND = '''"""The repair CLI (proposal 1001 M16): `ops status [--alive]`, `ops retry <subscription>`,
 `ops skip <subscription> <eventId>`, `ops retry-instance <pm> <instance>`,
-`ops skip-instance <pm> <instance> <commandId>`. One JSON document on stdout; it talks to the
-stores only, never to a running process."""
+`ops skip-instance <pm> <instance> <commandId>`, and where this app keeps the hash chain of the
+event store itself `ops verify`. One JSON document on stdout; it talks to the stores only, never to
+a running process."""
 
 from __future__ import annotations
 
@@ -575,17 +794,18 @@ import sys
 
 from django.core.management.base import BaseCommand
 
-from shared import app
+from shared import app, store
 
 USAGE = """usage: ops status [--alive]
        ops retry <subscription>
        ops skip <subscription> <eventId>
        ops retry-instance <pm> <instance>
-       ops skip-instance <pm> <instance> <commandId>"""
+       ops skip-instance <pm> <instance> <commandId>""" + ("\\n       ops verify" if store.verify else "")
 
 COMMANDS = {
     ("status",): app.ops_status,
     ("status", "--alive"): app.ops_alive,
+    **({("verify",): app.ops_verify} if store.verify else {}),
 }
 ARGUMENTS = {"retry": (1, app.ops_retry), "skip": (2, app.ops_skip), "retry-instance": (2, app.ops_retry_instance),
              "skip-instance": (3, app.ops_skip_instance)}
@@ -624,13 +844,18 @@ class Command(BaseCommand):
 
 WORKER_COMMAND = '''"""The worker role (proposal 1001 M16): every subscription (read models, policies, process
 manager feeds, outbound handlers) and the process engine, after a probe of every store and the
-cursors. `--parts` spreads the subscriptions over processes, one interpreter per core."""
+cursors. The first process prepares the stores and watches the others, which run the subscriptions:
+one interpreter per core. When one of them ends or stands still, all end."""
 
 from __future__ import annotations
 
 import asyncio
-import datetime as dt
+import contextlib
+import ctypes
+import functools
+import logging
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -639,15 +864,20 @@ from concurrent.futures import ThreadPoolExecutor
 
 from django.core.management.base import BaseCommand
 
-from shared import app, cursor, feed, otel
+from shared import app, cursor, feed, otel, readiness, store
+from shared.rows import DELETED_SWEEP_MS
 from shared import subscriptions as rule
 __IMPORTS__
 
+log = logging.getLogger("worker")
 SUBSCRIPTIONS: list[feed.Subscription] = [
 __SUBSCRIPTIONS__
 ]
-TICKS = __TICKS__
+PROCESS_MANAGERS: list = __MANAGERS__
 HEARTBEAT_EVERY_MS = 5000
+TURN_MS = 1000  # how often every loop says that it runs, and how often that is looked at
+# what still runs at the stop deadline ends with the process: a silent read store gets no more than this
+LAST_SAVE_MS = 1000
 
 
 class Command(BaseCommand):
@@ -656,35 +886,37 @@ class Command(BaseCommand):
     def add_arguments(self, parser):
         parser.add_argument("--part", type=int, default=None)
         parser.add_argument("--parts", type=int, default=None)
+        parser.add_argument("--turns", type=int, default=None)
+        parser.add_argument("--bell", type=int, default=None)
 
     def handle(self, *args, **options):
         otel.register()
-        part, parts = options["part"], options["parts"]
-        if part is None:  # the first process probes, prepares and starts the others
-            _unbeat()  # a beat of an earlier run must not read alive before this one beats
-            app.probe_stores()
-__ENSURE_INDEXES__
-            _ensure_cursors()
-            parts = parts or worker_processes()
-            children = [subprocess.Popen([sys.executable, sys.argv[0], "worker", f"--part={i}", f"--parts={parts}"])
-                        for i in range(1, parts)]
-            threading.Thread(target=_watch, args=(children,), daemon=True).start()
-            part = 0
-        else:
-            threading.Thread(target=_orphaned, args=(os.getppid(),), daemon=True).start()
-        asyncio.run(_run(*part_of(part, parts or 1), beat=part == 0))
-
-
-def _ensure_cursors() -> None:
-    attempt = 0
-    while True:
-        try:
-            cursor.ensure()
+        if options["part"] is not None:
+            _die_with_parent()
+            if options["bell"] is not None:
+                store.rung_by(options["bell"])
+            threading.Thread(target=feed.watch_standstills, daemon=True).start()
+            asyncio.run(_run(*part_of(options["part"], options["parts"]), options["part"] == 0, options["turns"]))
             return
-        except Exception as error:
-            attempt += 1
-            print(f"subscription cursors not ready ({rule.describe(error)})", flush=True)
-            time.sleep(rule.delay(attempt))
+        signal.signal(signal.SIGTERM, lambda *_: os._exit(0))  # nothing runs yet
+        _unbeat()  # a beat of an earlier run must not read alive before this one beats
+        app.probe_stores()
+        with _beating():
+            app.at_boot(readiness.ensure_indexes, "readStore indexes")
+            app.at_boot(readiness.upgrade_rows, "readStore rows")
+            for manager in PROCESS_MANAGERS:
+                app.at_boot(manager.carry_over, "readStore instances")
+            app.at_boot(cursor.ensure, "subscription cursors")
+            app.at_boot(cursor.check_stores, "event store")
+        threading.Thread(target=_forget, daemon=True).start()
+        _supervise(options["parts"] or worker_processes())
+
+
+def _forget() -> None:
+    """At the start and once an hour."""
+    while True:
+        readiness.forget_deletes()
+        time.sleep(DELETED_SWEEP_MS / 1000)
 
 
 def worker_processes() -> int:
@@ -693,12 +925,12 @@ def worker_processes() -> int:
     wanted = os.environ.get("WORKER_PROCESSES")
     if wanted:
         return max(1, int(wanted))
-    groups = len(_others()) + (1 if TICKS else 0)
+    groups = len(_others()) + (1 if PROCESS_MANAGERS else 0)
     return max(1, min(6, os.cpu_count() or 1, groups))
 
 
 def _engine_feeds() -> list:
-    return [s for s in SUBSCRIPTIONS if TICKS and s.id.startswith("pm_")]
+    return [s for s in SUBSCRIPTIONS if PROCESS_MANAGERS and s.id.startswith("pm_")]
 
 
 def _others() -> list:
@@ -709,27 +941,113 @@ def part_of(part: int, parts: int) -> tuple[list, list]:
     """The subscriptions and engine rounds process `part` of `parts` runs; process 0 runs the
     engine with its managers' feeds (their commits re-arm its wake), the others split the rest."""
     if parts <= 1:
-        return list(SUBSCRIPTIONS), list(TICKS)
-    if TICKS:
+        return list(SUBSCRIPTIONS), list(PROCESS_MANAGERS)
+    if PROCESS_MANAGERS:
         if part == 0:
-            return _engine_feeds(), list(TICKS)
+            return _engine_feeds(), list(PROCESS_MANAGERS)
         return _others()[part - 1::parts - 1], []
     return SUBSCRIPTIONS[part::parts], []
 
 
-def _watch(children) -> None:
-    # one process gone leaves its subscriptions unread: end them all, the container restarts
-    while all(child.poll() is None for child in children):
-        time.sleep(1)
+def _supervise(parts: int) -> None:
+    """Start the parts and wait: for the stop of the container, for a part that ends, for one that stands still."""
+    stop = threading.Event()
+    for number in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(number, lambda *_: stop.set())
+    turns, said = os.pipe()
+    os.set_blocking(turns, False)
+    os.set_blocking(said, False)
+    children, bells = [], []
+    for part in range(parts):
+        call, given = [sys.executable, sys.argv[0], "worker", f"--part={part}", f"--parts={parts}", f"--turns={said}"], [said]
+        if store.listen is not None:
+            rung, bell = os.pipe()
+            os.set_blocking(bell, False)
+            bells.append(bell)
+            given.append(rung)
+            call.append(f"--bell={rung}")
+        children.append(subprocess.Popen(call, pass_fds=given, env=os.environ | _connections(part, parts)))
+    store.let_go()
+    if store.listen is not None:
+        threading.Thread(target=store.listen, args=(functools.partial(_ring, bells),), daemon=True).start()
+    missed: dict[int, int] = {}
+    while not stop.wait(TURN_MS / 1000):
+        ended = next((child for child in children if child.poll() is not None), None)
+        still = _standing_still(turns, missed)
+        if ended is None and still is None:
+            continue
+        log.critical("A part of the worker %s, the worker ends", "ended" if still is None else
+                     f"stands still for {app.HEARTBEAT_STALE_MS // 1000} s")
+        for child in children:
+            child.kill()
+        _unbeat()
+        os._exit(1)
     for child in children:
-        child.kill()
-    _end()
+        child.terminate()
+    until = time.monotonic() + (feed.STOP_DEADLINE_MS + 1.5 * LAST_SAVE_MS) / 1000
+    for child in children:
+        try:
+            child.wait(max(0.0, until - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            child.kill()
+    _unbeat()
+    os._exit(0)
 
 
-def _orphaned(parent: int) -> None:
-    while os.getppid() == parent:
-        time.sleep(1)
-    _end()
+def _ring(bells: list[int]) -> None:
+    for bell in bells:
+        with contextlib.suppress(BlockingIOError):  # full: that part has a ring to come
+            os.write(bell, b".")
+
+
+CONNECTIONS = 13  # of the whole worker to a PostgreSQL event store, beside the one that listens
+
+
+def _connections(part: int, parts: int) -> dict[str, str]:
+    """The share of one part: each reads its feeds, only policies and process managers send commands."""
+    feeds = max(1, 3 // parts)
+    sending = [any(s.id.startswith(("policy_", "pm_")) for s in part_of(n, parts)[0]) for n in range(parts)]
+    left = min(10, CONNECTIONS - feeds * parts) // max(1, sum(sending))
+    share = {"DB_FEED_POOL_SIZE": str(feeds), "DB_POOL_SIZE": str(max(1, left) if sending[part] else 1)}
+    return {name: os.environ.get(name) or size for name, size in share.items()}
+
+
+def _standing_still(turns: int, missed: dict[int, int]) -> int | None:
+    """The part whose loop said nothing for HEARTBEAT_STALE_MS. It counts its own looks and not the time, so
+    a machine that slept is no loop that stands; neither is a part that a debugger paused."""
+    try:
+        for pid in os.read(turns, 65536).split():
+            missed[int(pid)] = 0
+    except BlockingIOError:
+        pass
+    for pid in missed:
+        missed[pid] = 0 if _paused(pid) else missed[pid] + 1
+        if missed[pid] * TURN_MS > app.HEARTBEAT_STALE_MS:
+            return pid
+    return None
+
+
+def _paused(pid: int) -> bool:
+    try:
+        with open(f"/proc/{pid}/stat") as stat:
+            return stat.read().rsplit(")", 1)[1].split()[0] in ("T", "t")
+    except OSError:
+        return False
+
+
+def _die_with_parent() -> None:
+    parent = os.getppid()
+    try:
+        ctypes.CDLL(None).prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
+    except (AttributeError, OSError):
+        log.debug("no signal at the end of the parent on this system")
+
+    def watch() -> None:
+        while os.getppid() == parent:
+            time.sleep(1)
+        os._exit(1)
+
+    threading.Thread(target=watch, daemon=True).start()
 
 
 def _unbeat() -> None:
@@ -739,64 +1057,110 @@ def _unbeat() -> None:
         pass
 
 
-def _end() -> None:
-    """Stop beating at once and end the process: compose restarts the worker."""
-    rule.STOPPING.set()
+class _FeedOf:
+    """What the timers of a process manager ask of its feed."""
+
+    def __init__(self, sid: str) -> None:
+        self.newest = functools.partial(store.newest, next(s.types for s in SUBSCRIPTIONS if s.id == sid))
+        self.reached = functools.partial(feed.reached, sid)
+        self.running = functools.partial(cursor.REGISTRY.runs, sid)
+
+
+async def _run(subscriptions, managers, beat: bool, turns: int) -> None:
+    loop, stop = asyncio.get_running_loop(), asyncio.Event()
+    for number in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(number, stop.set)
+    # a retrying handler sleeps in its thread: every subscription needs one of its own
+    loop.set_default_executor(ThreadPoolExecutor(max_workers=2 * len(subscriptions) + 2 * len(managers) + 4))
+    tasks = [asyncio.create_task(feed.run(s), name=f"feed of {s.id}") for s in subscriptions]
+    tasks += [asyncio.create_task(asyncio.to_thread(m.run, _FeedOf(m.id)), name=f"engine of {m.id}") for m in managers]
+    tasks.append(asyncio.create_task(_turn(turns), name="sign of life"))
+    if beat:
+        tasks.append(asyncio.create_task(_heartbeat(), name="heartbeat"))
+        tasks.append(asyncio.create_task(asyncio.to_thread(_store_beat, rule.STOPPING), name="heartbeat in the read store"))
+    stopped = asyncio.create_task(stop.wait())
+    done, _ = await asyncio.wait([*tasks, stopped], return_when=asyncio.FIRST_COMPLETED)
+    if stopped in done:
+        threading.Thread(target=_stop, args=(managers,)).start()
+        await asyncio.Event().wait()  # the feeds still need their loop
+    for task in done:  # none of them ever ends: one that did is a bug, and the container restarts
+        log.critical("The %s ended: %s", task.get_name(), task.exception() or "without an error")
     _unbeat()
     os._exit(1)
 
 
-async def _run(subscriptions, ticks, beat: bool) -> None:
-    # a retrying handler sleeps in its thread: every subscription needs one of its own
-    asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=2 * len(subscriptions) + len(ticks) + 4))
-    tasks = [asyncio.create_task(feed.run(s)) for s in subscriptions] + [asyncio.create_task(_tick(fn)) for fn in ticks]
-    if beat:
-        tasks.append(asyncio.create_task(_heartbeat(tasks[:])))
-    done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-    for task in done:  # a feed task never ends: one that did is a bug, and the container restarts
-        print(f"worker task ended: {task.exception() or 'without an error'}", flush=True)
-    _end()
+def _stop(managers) -> None:
+    """Nothing new starts; what runs may finish, then the cursors are saved."""
+    rule.STOPPING.set()
+    deadline = time.monotonic() + feed.STOP_DEADLINE_MS / 1000
+
+    def settle() -> None:
+        feed.stop(deadline)
+        for manager in managers:
+            manager.stop(deadline)
+
+    settling = threading.Thread(target=settle, daemon=True)
+    settling.start()
+    settling.join((feed.STOP_DEADLINE_MS + LAST_SAVE_MS) / 1000)
+    os._exit(0)
 
 
-async def _heartbeat(tasks) -> None:
-    """Touch the heartbeat file while every task of this process runs (`ops status --alive`)."""
-    while not any(task.done() for task in tasks):
+async def _turn(said: int) -> None:
+    while True:
         try:
-            with open(app.HEARTBEAT, "w") as beat:
-                beat.write(rule.now())
-        except OSError as error:
-            print(f"heartbeat not written ({error})", flush=True)
+            os.write(said, f"{os.getpid()} ".encode())
+        except BlockingIOError:  # the one who reads it is paused
+            pass
+        await asyncio.sleep(TURN_MS / 1000)
+
+
+async def _heartbeat() -> None:
+    """Touch the heartbeat file while every part of the worker runs (`ops status --alive`)."""
+    while True:
+        _write_beat()
         await asyncio.sleep(HEARTBEAT_EVERY_MS / 1000)
 
 
-async def _tick(engine) -> None:
-    """Timers, the outbox and the inbox of the process engine (0006 §6, §7): a round every TICK_MS
-    as the safety poll, and one at the earliest due timer, re-armed whenever a save woke it."""
-    while True:
-        poll_at = time.monotonic() + engine.TICK_MS / 1000
-        ran_at = dt.datetime.now(dt.timezone.utc)
-        try:
-            await asyncio.to_thread(engine.tick)
-        except Exception as error:
-            print(f"process engine round failed ({rule.describe(error)})", flush=True)
-        while (wait := await asyncio.to_thread(_until_next_round, engine, poll_at, ran_at)) > 0:
-            woken = await asyncio.to_thread(engine.WOKEN.wait, wait)
-            engine.WOKEN.clear()
-            if not woken:
-                break
-
-
-def _until_next_round(engine, poll_at: float, ran_at: dt.datetime) -> float:
-    """Seconds until the safety poll or the earliest due timer, whichever comes first; a timer
-    the last round already saw due (one that keeps failing) waits for the poll, never spins."""
-    wait = poll_at - time.monotonic()
+@contextlib.contextmanager
+def _beating():
+    """The worker says that it lives while it boots: the upgrade of many rows takes long."""
+    ended = threading.Event()
+    beats = [threading.Thread(target=beat, args=(ended,), daemon=True) for beat in (_beat, _store_beat)]
+    for beat in beats:
+        beat.start()
     try:
-        due = engine.earliest_due()
-    except Exception:  # the safety poll stays: the next round reports the store's failure
-        due = None
-    if due is not None and due > ran_at:
-        wait = min(wait, (due - dt.datetime.now(dt.timezone.utc)).total_seconds())
-    return max(0.0, wait)
+        yield
+    except BaseException:
+        ended.set()
+        beats[0].join()
+        _unbeat()
+        raise
+    ended.set()
+
+
+def _beat(ended: threading.Event) -> None:
+    while not ended.is_set():
+        _write_beat()
+        ended.wait(HEARTBEAT_EVERY_MS / 1000)
+
+
+def _write_beat() -> None:
+    try:
+        with open(f"{app.HEARTBEAT}.{os.getpid()}", "w") as beat:
+            beat.write(rule.now())
+        os.replace(beat.name, app.HEARTBEAT)  # never half written for the one who reads it
+    except OSError as error:
+        log.warning("heartbeat not written (%s)", error)
+
+
+def _store_beat(ended: threading.Event) -> None:
+    """For the api, which may run on another machine than the worker."""
+    while not ended.is_set():
+        try:
+            app.beat()
+        except Exception as error:
+            log.debug("heartbeat not stored (%s)", rule.describe(error))
+        ended.wait(app.WORKER_BEAT_EVERY_MS / 1000)
 '''
 
 START_SH = '''#!/bin/sh
@@ -813,7 +1177,17 @@ case "$APP_ROLE" in
   all)
     python manage.py boot
     python manage.py worker &
-    exec sh serve.sh
+    worker=$!
+    sh serve.sh &
+    server=$!
+    trap 'kill -TERM $worker $server 2>/dev/null; wait $worker; wait $server; exit 0' TERM INT
+    # one of the two without the other is no app: when one ends, the container ends and starts again
+    while kill -0 $worker 2>/dev/null && kill -0 $server 2>/dev/null; do
+      sleep 1 &
+      wait $!
+    done
+    kill -TERM $worker $server 2>/dev/null
+    exit 1
     ;;
   *)
     echo "APP_ROLE must be api, worker or all, not '${APP_ROLE}'" >&2
@@ -843,27 +1217,30 @@ CMD ["sh", "-c", "exec sh start.sh"]
 '''
 
 COMPOSE_HEAD = '''# Generated stack (proposal 1001 M16): eventstore (__KIND__), readstore (MongoDB: read
-# models, cursors, statuses, process instances), api (HTTP: commands, queries, /health, /_dev)
+# models, cursors, statuses, process instances), api (HTTP: commands, queries, /health)
 # and worker (subscriptions and the process engine), one image in two roles. Reads are
 # eventually consistent: the worker folds events into the rm_* collections the queries serve.
+#
+# To deploy: `docker compose -f compose.yaml up -d` with __SECRET__ in the environment or in a file .env.
+# It publishes the api only. The readstore has no login: whoever is in this compose network can read and write it.
 services:
 '''
 
-READSTORE = '''  readstore:
-    image: mongo:7
-    ports:
-      - "27018:27017"
-    volumes:
-      - readstore-data:/data/db
-    healthcheck:
-      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
-      # every second while it starts, every 30 s once it answers (Docker Engine 25 or later)
+HEALTHCHECK_TIMES = '''      # every second while it starts, every 30 s once it answers (Docker Engine 25 or later)
       interval: 30s
       timeout: 5s
       retries: 3
       start_period: 120s
       start_interval: 1s
-    restart: unless-stopped
+'''
+
+READSTORE = '''  readstore:
+    image: mongo:7
+    volumes:
+      - readstore-data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+''' + HEALTHCHECK_TIMES + '''    restart: unless-stopped
 '''
 
 ROLE = '''  __ROLE__:
@@ -880,38 +1257,53 @@ __ENV__
         condition: service_healthy
       readstore:
         condition: service_healthy
-__EXTRA__    restart: unless-stopped
+__EXTRA__    # more than the 8 s the process takes for what it has begun
+    stop_grace_period: 15s
+    restart: unless-stopped
 '''
 
 API_EXTRA = '''    ports:
       - "8080:8000"
     healthcheck:
       test: ["CMD", "python", "-c", "import sys, urllib.request; sys.exit(urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4).status != 200)"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-      start_period: 120s
-      start_interval: 1s
-'''
+''' + HEALTHCHECK_TIMES
 
 WORKER_EXTRA = '''    healthcheck:
       # alive while the worker runs its feeds, also with a halt: a halt never restarts it
       test: ["CMD", "ops", "status", "--alive"]
-      # every second while it starts, every 30 s once it answers, like the stores
-      interval: 30s
-      timeout: 5s
-      retries: 3
-      start_period: 120s
-      start_interval: 1s
-'''
+''' + HEALTHCHECK_TIMES
 
 COMPOSE_TAIL = '''
-# Domain console: this stack serves the 0004 dev contract (/_dev/*); point the
-# esdm-vue-reader viewer at http://localhost:8080 for commands, read models and events.
-
 volumes:
   eventstore-data:
   readstore-data:
+# compose starts nothing without this variable; a plain ${NAME:?} would stop the local stack too
+secrets:
+  eventstore:
+    environment: __SECRET__
+'''
+
+COMPOSE_OVERRIDE = '''# Local work only: `docker compose up` reads this file by itself, `docker compose -f compose.yaml up` does not.
+# It has a known secret for the event store, opens both stores to this machine and switches the domain console
+# surface of 1003 on (/_dev/* and CORS); never deploy it. `!reset` needs Docker Compose 2.24 or later.
+services:
+  eventstore:
+    secrets: !reset []
+__EVENTSTORE__
+  readstore:
+    ports:
+      - "127.0.0.1:27018:27017"
+
+  api:
+    environment:
+      __VARIABLE__: __LOCAL__
+      DEV_CONSOLE: "true"
+    ports: !override
+      - "127.0.0.1:8080:8000"
+
+  worker:
+    environment:
+      __VARIABLE__: __LOCAL__
 '''
 
 MAKEFILE = '''.PHONY: up down logs api-logs worker-logs ops test
@@ -949,7 +1341,7 @@ ENV_EXAMPLE = '''# Copy to .env for host runs (`python manage.py ...`). In docke
 # these themselves; the published host ports are __HOST_PORTS__.
 APP_ROLE=all
 APP_DEBUG=1
-SECRET_KEY=dev-insecure-key-do-not-use-in-production
+DEV_CONSOLE=true
 MONGO_URL=mongodb://127.0.0.1:27018
 MONGO_DB=app
 # OpenTelemetry: set the OTLP endpoint to export traces + metrics (off if unset)

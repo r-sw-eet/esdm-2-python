@@ -27,15 +27,7 @@ import os
 from config.settings import *  # noqa: F401,F403
 
 DEBUG = False
-ALLOWED_HOSTS = [h.strip() for h in os.environ.get("ALLOWED_HOSTS", "localhost,127.0.0.1,[::1]").split(",") if h.strip()]
-
-# with DEBUG off Django prints no traceback by default; a 500 must still reach the log
-LOGGING = {
-    "version": 1,
-    "disable_existing_loggers": False,
-    "handlers": {"console": {"class": "logging.StreamHandler"}},
-    "loggers": {"django": {"handlers": ["console"], "level": "ERROR"}},
-}
+ALLOWED_HOSTS = [h.strip() for h in os.environ.get("ALLOWED_HOSTS", "*").split(",") if h.strip()]
 '''
 
 GUNICORN_CONF = '''"""gunicorn settings; WEB_CONCURRENCY, GUNICORN_THREADS and GUNICORN_TIMEOUT override them."""
@@ -50,15 +42,17 @@ worker_class = "gthread"
 # sees every core of the host
 workers = int(os.environ.get("WEB_CONCURRENCY") or max(1, min(math.ceil(float(os.environ.get("APP_CPUS") or 1)), 8)))
 threads = int(os.environ.get("GUNICORN_THREADS", 4))
-# about one connection per thread: kept-alive clients otherwise pile onto one or two processes,
-# whose threads then queue behind one interpreter lock while the rest idle
-worker_connections = int(os.environ.get("GUNICORN_WORKER_CONNECTIONS", threads + 1))
+# connections to a PostgreSQL event store: 10 for all processes together
+os.environ.setdefault("DB_POOL_SIZE", str(max(1, 10 // workers)))
+# an idle kept-alive connection counts too, and a process at this limit accepts nothing more
+worker_connections = int(os.environ.get("GUNICORN_WORKER_CONNECTIONS", 1000))
 # above a client pool's idle timeout (90 s in hyper/reqwest): closing an idle connection first
 # races the client's next POST on it, which fails as "connection closed before message completed"
 keepalive = int(os.environ.get("GUNICORN_KEEPALIVE", 120))
 # a command projects and reacts on the request path; 30 s leaves room for a long drain
 timeout = int(os.environ.get("GUNICORN_TIMEOUT", 30))
-graceful_timeout = 20
+# requests in work may finish for this long on a stop; compose.yaml gives the container 15 s
+graceful_timeout = 8
 accesslog = None
 errorlog = "-"
 '''
@@ -74,12 +68,16 @@ exec gunicorn -c gunicorn.conf.py
 # measures the server and not a process count
 procs=$(awk -v c="${APP_CPUS:-1}" 'BEGIN { n = int(c); if (n < c) n++; if (n < 1) n = 1; if (n > 8) n = 8; print n }')
 export GRANIAN_WORKERS="${GRANIAN_WORKERS:-${WEB_CONCURRENCY:-$procs}}"
+# connections to a PostgreSQL event store: 10 for all processes together
+share=$((10 / GRANIAN_WORKERS))
+[ "$share" -gt 0 ] || share=1
+export DB_POOL_SIZE="${DB_POOL_SIZE:-$share}"
 export GRANIAN_BLOCKING_THREADS="${GRANIAN_BLOCKING_THREADS:-4}"
 # no per-process connection cap (GRANIAN_BACKPRESSURE): a connection queued at a full process
 # waits there for a free permit, and concurrent writes then timed out after 60 s
-# each process binds its own socket: /_dev/catalog stays 503 until all of them listen
+# each process binds its own socket: /health/ready stays 503 until all of them listen
 export WEB_LISTENERS="$GRANIAN_WORKERS"
-exec granian --interface wsgi --host 0.0.0.0 --port 8000 --http 1 --respawn-failed-workers config.wsgi:application
+exec granian --interface wsgi --host 0.0.0.0 --port 8000 --http 1 --workers-kill-timeout 8 config.wsgi:application
 ''',
 }
 

@@ -1,398 +1,286 @@
 """Proposal 0007: dynamic consistency boundaries, generator side.
 
-Validates each boundary (criteria are selectors, invariants are FEEL over `events` and the
-keys) and renders `shared/boundaries.py`: the compiled selectors and invariants plus the
-store-neutral steps of 0007 §3/§4 (which instances a write touches, what the check sees).
-The store-specific part (the lock on PostgreSQL, the bounded EventQL precondition on
-EventSourcingDB) stays in each adapter's application service.
+Validates each FEEL boundary and renders `shared/boundaries.py`, a copy of `runtime/boundaries.py` that
+holds the boundaries of the model.
 """
 
 from __future__ import annotations
 
-import json
+from dataclasses import dataclass, field
+from pathlib import Path
 
-from .feel import FeelError, compile_to_python, parse, type_errors
-from .model import Boundary, Event, Model
-from .names import camel
+from .feel import ANY, FeelError, Scope, Type, compile_predicate, mismatch, read, reads_clock, schema_type, scope_of, union_scope
+from .model import Aggregate, Boundary, BoundaryKey, Command, Event, Findings, Model
 
-_FORBIDDEN_KEYS = {"event", "events", "type", "data"}
+_SOURCE = (Path(__file__).resolve().parent / "runtime" / "boundaries.py").read_text()
+_PLACE = "BOUNDARIES: list[Boundary] = []\n"
+_RESERVED = ("event", "events", "type", "data", "item")
+_TEXT = Type("string")
+
+
+@dataclass(frozen=True)
+class Comparison:
+    field: str
+    key: str | None
+    literal: object = None
+
+
+@dataclass
+class BoundaryPlan:
+    boundary: Boundary
+    # Per consulted event the criteria in disjunctive normal form
+    consults: list[tuple[Event, list[list[Comparison]]]] = field(default_factory=list)
+    invariants: list[tuple[str, dict]] = field(default_factory=list)
+
+    @property
+    def name(self) -> str:
+        return self.boundary.name
 
 
 def active(model: Model) -> list[Boundary]:
-    """Boundaries this generator compiles: FEEL strings only (prose ones are skipped, 0007 §7)."""
     return [b for b in model.boundaries if b.feel]
 
 
-def warnings(model: Model) -> list[str]:
-    out = [f"boundary {b.name}: its rules are prose, so it is skipped (0007 §7)" for b in model.boundaries if not b.feel]
-    published = {(c.bounded_context, c.aggregate, e) for a in model.aggregates() for c in a.commands for e in c.publishes}
-    for boundary in active(model):
-        if not boundary.invariants:
-            out.append(f"boundary {boundary.name}: no invariants, it checks nothing (0007 W1)")
-        for consult in boundary.consults:
-            if (consult.bounded_context, consult.aggregate, consult.event) not in published:
-                out.append(f'boundary {boundary.name}: no command publishes "{consult.event}" (0007 W2)')
-        named = set()
-        for consult in boundary.consults:
-            event = _consulted_event(model, consult)
-            if event is None:
-                continue
-            try:
-                named |= {key for key, _ in _pairs(parse(consult.criteria), [], {k.name for k in boundary.keys},
-                                                   {f.name for f in event.data})}
-            except FeelError:
-                continue
-        for key in boundary.keys:
-            if key.name not in named:
-                out.append(f'boundary {boundary.name}: key "{key.name}" appears in no criteria (0007 W3)')
-    return out
+def _commands(model: Model) -> list[tuple[Aggregate, Command]]:
+    return [(aggregate, command) for aggregate in model.aggregates() for command in aggregate.commands]
 
 
-def _field(schema, name: str):
-    return next((f for f in schema if f.name == name), None)
+def _is_bound(command: Command, boundary: Boundary) -> bool:
+    return command.boundary == boundary.name and command.bounded_context == boundary.bounded_context
 
 
-def _guarded_commands(model: Model, boundary: Boundary) -> list:
-    """The commands that publish an event the boundary consults."""
-    consulted = {(c.bounded_context, c.aggregate, c.event) for c in boundary.consults}
-    return [c for a in model.aggregates() for c in a.commands
-            if any((c.bounded_context, c.aggregate, e) in consulted for e in c.publishes)]
+def _publishes(aggregate: Aggregate, command: Command, event: Event) -> bool:
+    return event.name in command.publishes and aggregate.event(event.name) is event
 
 
-def _bound_commands(model: Model, boundary: Boundary) -> list:
-    """The commands scoped to the boundary itself."""
-    return [c for a in model.aggregates() for c in a.commands
-            if c.bounded_context == boundary.bounded_context and c.aggregate == boundary.name]
+def _comparison(node: dict, event: Event, keys: list[str]) -> Comparison:
+    if node["t"] != "bin" or node["op"] != "=":
+        raise FeelError('only "=" comparisons are allowed')
+    sides = [node["l"], node["r"]]
+    of_event = next((s for s in sides if s["t"] == "path" and s["target"]["t"] == "id" and s["target"]["name"] == "event"), None)
+    if of_event is None:
+        raise FeelError("a comparison needs event.<field> on one side")
+    name, other = of_event["property"], next(s for s in sides if s is not of_event)
+    if not event.data.has(name):
+        raise FeelError(f'"{event.name}" has no data property "{name}"')
+    if other["t"] == "id":
+        if other["name"] not in keys:
+            raise FeelError(f'"{other["name"]}" is not a key of identifiedBy')
+        return Comparison(name, other["name"])
+    if other["t"] in ("str", "num", "bool"):
+        return Comparison(name, None, other["v"])
+    raise FeelError("the other side must be a key or a literal")
 
 
-def key_types(model: Model, boundary: Boundary, pairs: list[tuple[str, object]]) -> dict[str, str]:
-    """The type of each key (0007 section 3): the consulted event's field it is compared with in a
-    criteria, else the payload field of a guarded or bound command; never the boundary's own name."""
-    types: dict[str, str] = {}
-    for key, field in pairs:
-        types.setdefault(key, field.json_type)
-    for key in boundary.keys:
-        if key.field is None:
+def _alternatives(node: dict, event: Event, keys: list[str]) -> list[list[Comparison]]:
+    if node["t"] == "or":
+        return _alternatives(node["l"], event, keys) + _alternatives(node["r"], event, keys)
+    if node["t"] == "and":
+        return [[*a, *b] for a in _alternatives(node["l"], event, keys) for b in _alternatives(node["r"], event, keys)]
+    return [[_comparison(node, event, keys)]]
+
+
+# --- commands that are bound to a boundary (section 8) ---
+
+
+def _given_type(command: Command, name: str, keys: tuple[BoundaryKey, ...]) -> Type:
+    """The type of what gives a field of a free-standing event its value: the command, else the key of its name."""
+    key = next((k for k in keys if k.name == name), None)
+    given = command.data.field(name)
+    if given is None and key is not None and key.source == "command-payload":
+        given = command.data.field(key.field or "")
+    return schema_type(given.schema) if given is not None else ANY if key is None else _TEXT
+
+
+def bound_command_findings(model: Model) -> Findings:
+    """Also for a boundary that is prose."""
+    found = Findings()
+    for aggregate, command in _commands(model):
+        if command.boundary is None:
             continue
-        for command in _guarded_commands(model, boundary) + _bound_commands(model, boundary):
-            found = _field(command.data, key.field)
-            if found is not None:
-                types.setdefault(key.name, found.json_type)
-    return types
 
+        def fail(code: str, message: str, name: str = command.name) -> None:
+            found.errors.append(f'0007 {code}: command "{name}": {message}')
 
-def _consulted_event(model: Model, consult) -> Event | None:
-    aggregate = model.aggregate(consult.bounded_context, consult.aggregate)
-    return aggregate.event(consult.event) if aggregate is not None else None
-
-
-def _pairs(node: dict, errors: list[str], keys: set[str], fields: set[str]) -> list[tuple[str, str]]:
-    """The (key, field) pairs of a selector, `event.<field> = <key>`; anything else is E1."""
-    t = node.get("t")
-    if t in ("and", "or"):
-        return _pairs(node["l"], errors, keys, fields) + _pairs(node["r"], errors, keys, fields)
-    if t == "bin" and node["op"] == "=":
-        left, right = node["l"], node["r"]
-        if right.get("t") == "path":
-            left, right = right, left
-        if left.get("t") != "path" or left["target"].get("t") != "id" or left["target"]["name"] != "event":
-            errors.append("a criteria comparison must read event.<field> (0007 E1)")
-            return []
-        field = left["property"]
-        if field not in fields:
-            errors.append(f'criteria reads event.{field}, which the consulted event does not declare (0007 E1)')
-        if right.get("t") == "id":
-            if right["name"] not in keys:
-                errors.append(f'criteria names "{right["name"]}", which identifiedBy does not declare (0007 E1)')
-                return []
-            return [(right["name"], field)]
-        if right.get("t") in ("str", "num", "bool"):
-            return []
-        errors.append("a criteria compares event.<field> with a key or a literal only (0007 E1)")
-        return []
-    errors.append("a criteria may use =, and, or and parentheses only (0007 E1)")
-    return []
-
-
-def validate(model: Model) -> list[str]:
-    errors: list[str] = []
-    for boundary in active(model):
-        keys = {k.name for k in boundary.keys}
-        for key in keys:
-            if key in _FORBIDDEN_KEYS or "-" in key:
-                errors.append(f'{boundary.name}: key "{key}" cannot be named in FEEL (0007 E3)')
-        names = [c.event for c in boundary.consults]
-        for name in sorted({n for n in names if names.count(n) > 1}):
-            errors.append(f'{boundary.name}: two consults name the event "{name}" (0007 E4)')
-        compared: list[tuple[str, object]] = []
-        for consult in boundary.consults:
-            if consult.bounded_context != boundary.bounded_context:
-                errors.append(f"{boundary.name}: consults {consult.event} of another bounded context (0007 E5)")
-            event = _consulted_event(model, consult)
-            if event is None:
-                errors.append(f"{boundary.name}: consults the unknown event {consult.aggregate}/{consult.event}")
-                continue
-            try:
-                pairs = _pairs(parse(consult.criteria), errors, keys, {f.name for f in event.data})
-                compared += [(key, _field(event.data, field)) for key, field in pairs if _field(event.data, field)]
-            except FeelError as error:
-                errors.append(f"{boundary.name}: criteria of {consult.event}: {error} (0007 E1)")
-        types = key_types(model, boundary, compared)
-        for invariant in boundary.invariants:
-            try:
-                node = parse(invariant.rule)
-            except FeelError as error:
-                errors.append(f"{boundary.name}: invariant {invariant.name}: {error} (0007 E2)")
-                continue
-            for name in _free_ids(node):
-                if name not in keys | {"events"}:
-                    errors.append(f'{boundary.name}: invariant {invariant.name} names "{name}" (0007 E2)')
-            errors += [f"{boundary.name}: invariant {invariant.name}: {e} (0007 E2)" for e in type_errors(node, types)]
-        for key in boundary.keys:
-            if key.source != "command-payload" or key.field is None:
-                continue
-            for command in _bound_commands(model, boundary):
-                if _field(command.data, key.field) is None:
-                    errors.append(f'{boundary.name}: command "{command.name}" lacks "{key.field}" (0007 E6)')
-    return [f"boundary {e}" for e in errors]
-
-
-def _free_ids(node, scope: frozenset = frozenset()) -> list[str]:
-    found: list[str] = []
-    if isinstance(node, dict):
-        t = node.get("t")
-        if t == "id":
-            return [] if node["name"] in scope else [node["name"]]
-        if t == "filter":
-            # inside the brackets, type and data are the item's own entries
-            return _free_ids(node["target"], scope) + _free_ids(node["cond"], scope | {"type", "data", "item"})
-        if t == "quant":
-            return _free_ids(node["collection"], scope) + _free_ids(node["predicate"], scope | {node["variable"]})
-        if t == "path":
-            return _free_ids(node["target"], scope)
-        for value in node.values():
-            found += _free_ids(value, scope)
-    elif isinstance(node, (list, tuple)):
-        for value in node:
-            found += _free_ids(value, scope)
+        boundary = next((b for b in model.boundaries if _is_bound(command, b)), None)
+        if boundary is None:
+            fail("E7", f'the boundary "{command.boundary}" does not exist in "{command.bounded_context}"')
+            continue
+        for key in [k for k in boundary.keys if k.source == "command-payload"]:
+            source = command.data.field(key.field or "")
+            if source is None:
+                fail("E6", f'it has no "{key.field}" for the key "{key.name}"')
+            elif not source.required and not source.has_default:
+                fail("E6", f'"{key.field}" fills the key "{key.name}" and is not required')
+        names = [key.name for key in boundary.keys]
+        for event in filter(None, map(aggregate.event, command.publishes)):
+            for data in event.data:
+                given = command.data.field(data.name)
+                if data.required and not data.has_default and data.name not in names \
+                        and not (given is not None and (given.required or given.has_default)):
+                    fail("E9", f'nothing fills the required "{data.name}" of "{event.name}"')
+            for data in event.data:
+                other = mismatch(_given_type(command, data.name, boundary.keys), schema_type(data.schema))
+                if other is not None:
+                    fail("E9", f'what fills "{data.name}" of "{event.name}" {other}')
     return found
 
 
-def consulted_events(model: Model) -> set[tuple[str, str, str]]:
-    return {(c.bounded_context, c.aggregate, c.event) for b in active(model) for c in b.consults}
+# --- the boundary itself ---
 
 
-def _eventql(node: dict) -> str:
-    """A selector as a Python expression that builds its EventQL text from `keys`."""
-    t = node["t"]
-    if t in ("and", "or"):
-        word = "AND" if t == "and" else "OR"
-        return f'"(" + {_eventql(node["l"])} + " {word} " + {_eventql(node["r"])} + ")"'
-    left, right = node["l"], node["r"]
-    if right.get("t") == "path":
-        left, right = right, left
-    path = f"e.data.payload.{camel(left['property'])} == "
-    if right["t"] == "id":
-        return f'"{path}" + quote(keys[{right["name"]!r}])'
-    if right["t"] == "str":
-        return json.dumps(path + "'" + right["v"].replace("'", "") + "'")
-    return json.dumps(path + json.dumps(right["v"]))
+def plan(boundary: Boundary, model: Model) -> tuple[BoundaryPlan | None, Findings]:
+    """Resolves a boundary and runs the validation of 0007. A prose one gets no plan."""
+    found, out = Findings(), BoundaryPlan(boundary)
+
+    def fail(code: str, message: str) -> None:
+        found.errors.append(f'0007 {code}: boundary "{boundary.name}": {message}')
+
+    def warn(code: str, message: str) -> None:
+        found.warnings.append(f'0007 {code}: boundary "{boundary.name}": {message}')
+
+    if not boundary.feel:
+        warn("W4", "its rules are prose, so it is not compiled and checks nothing")
+        return None, found
+    keys = [key.name for key in boundary.keys]
+    for key in boundary.keys:
+        if key.name in _RESERVED or "-" in key.name:
+            fail("E3", f'key "{key.name}" cannot be used in FEEL')
+        if key.source == "generated" and key.generator != "uuid":
+            fail("E8", f'key "{key.name}" names the generator "{key.generator}", only "uuid" is known')
+    types = _key_types(model, boundary)
+    compared: set[str] = set()
+    names: list[str] = []
+    for consult in boundary.consults:
+        if consult.event in names:
+            fail("E4", f'event "{consult.event}" is consulted twice')
+        names.append(consult.event)
+        if consult.bounded_context != boundary.bounded_context:
+            fail("E5", f'event "{consult.event}" lies in another bounded context')
+        event = model.event(consult)
+        if event is None:
+            fail("E1", f'consulted event "{consult.event}" does not exist')
+            continue
+        fields = scope_of(event.data)
+        node, errors = read(consult.criteria, {**dict.fromkeys(keys, ANY), **types, "event": Type("object", of=fields)},
+                            "predicate")
+        if node is not None:
+            try:
+                conjuncts = _alternatives(node, event, keys)
+            except FeelError as error:
+                errors = [str(error)]
+        if node is None or errors:
+            fail("E1", f'criteria of "{consult.event}": {", ".join(errors)}')
+            continue
+        for comparison in [c for conjunct in conjuncts for c in conjunct if c.key is not None]:
+            compared.add(str(comparison.key))
+            # A key is what it is compared with: the next criteria and the invariants see its type.
+            types.setdefault(str(comparison.key), fields[comparison.field])
+        out.consults.append((event, conjuncts))
+
+    item = Type("object", of={"type": Type("string", values=tuple(names)),
+                              "data": Type("object", of=union_scope(scope_of(event.data) for event, _ in out.consults))})
+    scope = {**dict.fromkeys(keys, ANY), **types, "events": Type("list", item=item)}
+    for invariant in boundary.invariants:
+        node, errors = read(invariant.rule, scope, "predicate")
+        for message in errors:
+            fail("E2", f'invariant "{invariant.name}": {message}')
+        if node is not None:
+            out.invariants.append((invariant.name, node))
+            if reads_clock(node):
+                warn("W5", f'invariant "{invariant.name}" reads the clock, so time alone can break it')
+
+    if not boundary.invariants:
+        warn("W1", "no invariants, so it checks nothing")
+    publishers = [command for event, _ in out.consults for aggregate, command in _commands(model)
+                  if _publishes(aggregate, command, event)]
+    for event, _ in out.consults:
+        if not any(_publishes(aggregate, command, event) for aggregate, command in _commands(model)):
+            warn("W2", f'no command publishes "{event.name}"')
+    if any(command.boundary != boundary.name for command in publishers):
+        for key in boundary.keys:
+            if key.source == "command-payload" and key.name not in compared:
+                warn("W3", f'key "{key.name}" appears in no criteria, so a command of an aggregate cannot fill it')
+    return out, found
 
 
-def _narrow_tree(node: dict, event) -> dict:
-    """The criteria's `event.<field> = <key>` comparisons under AND and OR, for a store that
-    narrows the consulted rows before the check: anything else matches every row."""
-    kind = node.get("t")
-    if kind in ("and", "or"):
-        return {"t": kind, "l": _narrow_tree(node["l"], event), "r": _narrow_tree(node["r"], event)}
-    if kind != "bin" or node.get("op") != "=":
-        return {"t": "any"}
-    left, right = node["l"], node["r"]
-    if right.get("t") == "path":
-        left, right = right, left
-    target = left.get("target") or {}
-    if left.get("t") != "path" or target.get("t") != "id" or target.get("name") != "event" or right.get("t") != "id":
-        return {"t": "any"}
-    if not event.data.has(left["property"]):
-        return {"t": "any"}
-    return {"t": "eq", "field": camel(left["property"]), "key": right["name"]}
+def _key_types(model: Model, boundary: Boundary) -> Scope:
+    """What the keys are before any criteria: a text that is fixed or minted, or the field of a bound command."""
+    scopes: list[Scope] = [{k.name: _TEXT for k in boundary.keys if k.source != "command-payload"}]
+    for _, command in _commands(model):
+        if _is_bound(command, boundary):
+            fields = scope_of(command.data)
+            scopes.append({k.name: fields[k.field] for k in boundary.keys if k.field is not None and k.field in fields})
+    return union_scope(scopes)
+
+
+def plans(model: Model) -> list[BoundaryPlan]:
+    """The boundaries of a checked model."""
+    return [found for boundary in model.boundaries if (found := plan(boundary, model)[0]) is not None]
+
+
+def judges(found: BoundaryPlan, aggregate: Aggregate, command: Command) -> bool:
+    """Whether every write of the command is checked against the boundary."""
+    return _is_bound(command, found.boundary) or any(_publishes(aggregate, command, event) for event, _ in found.consults)
+
+
+def allowed(planned: list[BoundaryPlan], aggregate: Aggregate, command: Command) -> dict[str, list[str]]:
+    """Per boundary that judges the command the invariants that do not stop it while they are broken already."""
+    named = {p.name: [name for name, _ in p.invariants if name in command.allowed_while_broken]
+             for p in planned if command.allowed_while_broken and judges(p, aggregate, command)}
+    return {name: names for name, names in named.items() if names}
+
+
+# --- emission ---
+
+
+def compile_rule(node: dict) -> str:
+    """An invariant over `events` and the keys of its instance."""
+    return compile_predicate(node, lambda name: "events" if name == "events" else f"keys[{name!r}]")
+
+
+def _comparisons(conjunct: list[Comparison]) -> str:
+    return "[" + ", ".join(f"Comparison({c.field!r}, {c.key!r}{'' if c.key else f', {c.literal!r}'})" for c in conjunct) + "]"
 
 
 def module_source(model: Model) -> str:
     """`shared/boundaries.py`: Django-free, shared by both targets."""
-    lines = [
-        '"""Dynamic consistency boundaries (proposal 0007): one rule across the events of many',
-        "records. `plan` names the instances a write touches, `check` evaluates the invariants",
-        "over what the store holds plus the new events. The application service takes the read",
-        'position, reads and appends; this module never talks to a store."""',
-        "",
-        "from __future__ import annotations",
-        "",
-        "import re",
-        "",
-        "from shared.errors import concurrent_write, invariant_violation",
-        "",
-        r'''_SAFE = re.compile(r"^[^'\\\x00-\x1f]*$")''',
-        "",
-        "",
-        "def quote(value) -> str:",
-        '    """An EventQL string literal; a value that cannot be quoted safely is refused, never spliced."""',
-        "    text = str(value)",
-        "    if not _SAFE.match(text):",
-        '        raise ValueError("a boundary key holds a character that cannot be quoted for EventQL")',
-        "    return \"'\" + text + \"'\"",
-        "",
-        "",
-        "BOUNDARIES = [",
-    ]
-    for boundary in active(model):
-        lines.append("    {")
-        lines.append(f'        "name": {boundary.name!r},')
-        lines.append('        "consults": {')
-        for consult in boundary.consults:
-            event = _consulted_event(model, consult)
-            node = parse(consult.criteria)
-            pairs = _pairs(node, [], {k.name for k in boundary.keys}, {f.name for f in event.data})
-            test = compile_to_python(
-                node,
-                lambda name: "data" if name == "event" else f"keys[{name!r}]",
-            )[0]
-            lines.append(f"            {consult.event!r}: {{")
-            lines.append(f'                "type": {event.type!r},')
-            lines.append(f'                "pairs": {pairs!r},')
-            lines.append(f'                "narrow": {_narrow_tree(node, event)!r},')
-            lines.append(f'                "test": lambda data, keys: {test},')
-            lines.append(f'                "eventql": lambda keys: {_eventql(node)},')
-            lines.append("            },")
-        lines.append("        },")
-        lines.append('        "invariants": [')
-        for invariant in boundary.invariants:
-            expr = compile_to_python(
-                parse(invariant.rule),
-                lambda name: "events" if name == "events" else f"keys[{name!r}]",
-            )[0]
-            lines.append(f"            ({invariant.name!r}, lambda events, keys: {expr}),")
-        lines.append("        ],")
-        lines.append("    },")
-    lines.append("]")
-    lines += [
-        "",
-        "EVENT_TYPES = {",
-        *sorted({
-            f"    {_consulted_event(model, c).type!r}: {c.event!r},"
-            for b in active(model)
-            for c in b.consults
-        }),
-        "}",
-        "",
-        "",
-        "def _instances(consult: dict, data: dict) -> list[dict]:",
-        '    """0007 §3: each `event.<field> = <key>` comparison gives that key the event\'s value."""',
-        "    by_key: dict[str, list] = {}",
-        "    for key, field in consult[\"pairs\"]:",
-        "        if data.get(field) is not None:",
-        "            by_key.setdefault(key, []).append(data[field])",
-        "    combos = [{}]",
-        "    for key, values in by_key.items():",
-        "        combos = [{**combo, key: value} for combo in combos for value in dict.fromkeys(values)]",
-        "    return [combo for combo in combos if combo and consult[\"test\"](data, combo)]",
-        "",
-        "",
-        "def plan(new_events: list[tuple[str, dict]]) -> list[tuple[dict, dict]]:",
-        '    """The (boundary, keys) instances that a write of these (event name, data) pairs touches."""',
-        "    out: list[tuple[dict, dict]] = []",
-        "    for boundary in BOUNDARIES:",
-        "        for name, data in new_events:",
-        "            consult = boundary[\"consults\"].get(name)",
-        "            if consult is None:",
-        "                continue",
-        "            for keys in _instances(consult, data):",
-        "                if (boundary, keys) not in out:",
-        "                    out.append((boundary, keys))",
-        "    return out",
-        "",
-        "",
-        "def belongs(boundary: dict, keys: dict, name: str, data: dict) -> bool:",
-        "    consult = boundary[\"consults\"].get(name)",
-        "    try:",
-        "        return consult is not None and consult[\"test\"](data, keys) is True",
-        "    except (TypeError, KeyError):",
-        "        return False",
-        "",
-        "",
-        "def check(command: str, boundary: dict, keys: dict, history: list[tuple[str, dict]], new_events: list[tuple[str, dict]]) -> None:",
-        '    """Raise InvariantViolation unless every invariant holds over the history plus the new events."""',
-        "    events = [",
-        "        {\"type\": name, \"data\": data}",
-        "        for name, data in [*history, *new_events]",
-        "        if belongs(boundary, keys, name, data)",
-        "    ]",
-        "    for invariant, rule in boundary[\"invariants\"]:",
-        "        try:",
-        "            holds = rule(events, keys) is True",
-        "        except (TypeError, KeyError, ValueError):",
-        "            holds = False",
-        "        if not holds:",
-        "            raise refuse(command, boundary, invariant)",
-        "",
-        "",
-        "def refuse(command: str, boundary: dict, invariant: str | None = None):",
-        '    """The refusal of a write on a boundary: an invariant it breaks, else a lost race."""',
-        "    if invariant:",
-        "        return invariant_violation(command, boundary[\"name\"], invariant)",
-        "    return concurrent_write(command, boundary[\"name\"])",
-        "",
-        "",
-        "def lock_name(boundary: dict, keys: dict) -> str:",
-        "    return boundary[\"name\"] + \"|\" + \"|\".join(f\"{k}={keys[k]}\" for k in sorted(keys))",
-        "",
-        "",
-        "def selector(boundary: dict, keys: dict) -> str:",
-        '    """The EventQL condition that finds this instance\'s consulted events."""',
-        "    parts = [",
-        "        f\"(e.type == {quote(consult['type'])} AND {consult['eventql'](keys)})\"",
-        "        for consult in boundary[\"consults\"].values()",
-        "    ]",
-        "    return \"(\" + \" OR \".join(parts) + \")\"",
-    ]
-    return "\n".join(lines) + "\n"
+    lines = ["BOUNDARIES: list[Boundary] = ["]
+    for found in plans(model):
+        fixed = {k.name: k.value for k in found.boundary.keys if k.source == "static"}
+        lines += [
+            "    Boundary(",
+            f"        name={found.name!r},",
+            f"        keys={tuple(k.name for k in found.boundary.keys)!r},",
+            f"        fixed={fixed!r},",
+            "        consults=[",
+            *(f"            ({event.type!r}, {event.name!r}, [{', '.join(map(_comparisons, conjuncts))}]),"
+              for event, conjuncts in found.consults),
+            "        ],",
+            "        invariants=[",
+            *(f"            ({name!r}, lambda events, keys: {compile_rule(node)})," for name, node in found.invariants),
+            "        ],",
+            "    ),",
+        ]
+    return _SOURCE.replace(_PLACE, "\n".join([*lines, "]"]) + "\n")
 
 
 ERRORS = '''
 
-class InvariantViolation(DomainViolation):
-    """A write would break an invariant of a dynamic consistency boundary (0007)."""
-
-    error_code = "INVARIANT_VIOLATION"
-
-    def __init__(self, command: str, boundary: str, invariant: str) -> None:
-        self.command = command
-        self.boundary = boundary
-        self.invariant = invariant
-        super().__init__(f"{command} breaks {invariant} of {boundary}")
-
-    def details(self) -> dict:
-        return {"errorCode": self.error_code, "command": self.command, "boundary": self.boundary, "invariant": self.invariant}
-
-
 class ConcurrentWrite(DomainViolation):
-    """Another write kept coming in between the boundary check and the append (0007 §4 step 6)."""
+    """Another write kept coming in between the boundary check and the append (0007 section 4)."""
 
     error_code = "CONCURRENT_WRITE"
 
-    def __init__(self, command: str, boundary: str) -> None:
+    def __init__(self, command: str, boundary: str, attempts: int) -> None:
         self.command = command
         self.boundary = boundary
-        super().__init__(f"{command} lost 3 concurrent writes on {boundary}")
+        super().__init__(f"{command} lost {attempts} concurrent writes on {boundary}")
 
     def details(self) -> dict:
         return {"errorCode": self.error_code, "command": self.command, "boundary": self.boundary}
 
 
-def invariant_violation(command: str, boundary: str, invariant: str) -> InvariantViolation:
-    return InvariantViolation(command, boundary, invariant)
-
-
-def concurrent_write(command: str, boundary: str) -> ConcurrentWrite:
-    return ConcurrentWrite(command, boundary)
+def concurrent_write(command: str, boundary: str, attempts: int) -> ConcurrentWrite:
+    return ConcurrentWrite(command, boundary, attempts)
 '''

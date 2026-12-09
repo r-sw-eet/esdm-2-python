@@ -1,525 +1,573 @@
 """Proposal 0010: external systems, generator side.
 
-Loads the wiring files (`external-systems/outbound/*.yaml`, `external-systems/inbound/*.yaml`),
-validates them against the catalog (E1-E6, W1-W3) and renders the store-neutral
-`shared/external.py`: one typed function per outbound call, a throwing stub per unwired
-capability, the event handlers that call them, and the inbound routes. The Django views for
-the routes and the dispatch of the route's command are per target.
+Reads the wiring files (`external-systems/outbound/*.yaml`, `external-systems/inbound/*.yaml`), validates
+them against the catalog and renders `shared/external.py`: a copy of `runtime/external.py` with one function
+per outbound call, a throwing stub per unwired capability, the event handlers and the inbound routes.
 """
 
 from __future__ import annotations
 
+import json
 import re
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
 from pathlib import Path
 
-import yaml
-
-from .feel import FeelError, compile_to_python, parse
-from .model import Command, EventHandler, Model
+from .feel import ANY, FeelError, Scope, Type, common_scope, compile_mapping, compile_predicate, compile_to_python, parse, \
+    check, read, scope_of
+from .model import Aggregate, Command, CommandRef, Event, ExternalSystem, Findings, Model, ModelError, read_yaml
 from .names import snake
+from .rules import CompiledRule, compiled_rules
+from .runtime.values import same_kind
 
+_SOURCE = (Path(__file__).resolve().parent / "runtime" / "external.py").read_text()
 _SECRETISH = re.compile(r"^(sk|pk|rk|xkey|key|tok)[-_]|^[A-Za-z0-9+/]{32,}={0,2}$", re.IGNORECASE)
-_ENV_NAME = re.compile(r"^[A-Z][A-Z0-9_]*$")
-_BASE_ENV = re.compile(r"^\$\{([A-Z][A-Z0-9_]*)\}$")
-HANDLER_ROUNDS = 2
+_ENV_NAME = re.compile(r"[A-Z][A-Z0-9_]*")
+_BASE_ENV = re.compile(r"\$\{([A-Z][A-Z0-9_]*)\}")
+_KEYS = {
+    "outbound": ("system", "description", "base-url", "auth", "calls"),
+    "auth": ("kind", "env", "header"),
+    "call": ("description", "method", "path", "params", "body", "retry", "response"),
+    "value": ("type", "from", "value"),
+    "retry": ("times", "backoff"),
+    "response": ("log",),
+    "inbound": ("system", "description", "routes"),
+    "route": ("description", "capability", "path", "token", "payload", "command", "answer"),
+    "token": ("kind", "env", "header"),
+    "command": ("boundedContext", "aggregate", "dynamicConsistencyBoundary", "name"),
+    "answer": ("status", "idempotent"),
+}
+_METHODS = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE")
+_BODYLESS = ("GET", "HEAD")
+_TYPES = ("string", "integer", "number", "boolean", "array", "object")
 
 
-def load_wiring(directory: Path | None) -> tuple[dict[str, dict], dict[str, dict], list[str]]:
-    """(outbound, inbound, E5 errors); a missing directory means no wiring at all."""
-    outbound: dict[str, dict] = {}
-    inbound: dict[str, dict] = {}
-    errors: list[str] = []
-    if directory is None or not directory.is_dir():
-        return outbound, inbound, errors
-    for path in sorted(directory.rglob("*.y*ml")):
-        side = path.parent.name if path.parent.parent == directory else None
-        if side not in ("outbound", "inbound"):
-            errors.append(f"wiring {path.relative_to(directory)}: sits outside outbound/ or inbound/ (0010 E5)")
+def _record(value) -> dict:
+    return {str(key): item for key, item in value.items()} if isinstance(value, dict) else {}
+
+
+# --- the files ---
+
+
+def load_wiring(model_dir: Path, explicit: Path | None, model: Model) -> None:
+    """Reads `<model>/external-systems` or the folder beside the model, unless one is given, into the model."""
+    candidates = [explicit] if explicit is not None else [model_dir / "external-systems", model_dir.parent / "external-systems"]
+    directory = next((c for c in candidates if c.is_dir()), None)
+    if directory is None:
+        if explicit is not None:
+            raise ModelError(f'the wiring folder "{explicit}" does not exist')
+        return
+    for path in sorted(p for p in directory.rglob("*") if p.is_file() and p.suffix in (".yaml", ".yml")):
+        relative = path.relative_to(directory)
+        side = relative.parts[0]
+        if len(relative.parts) != 2 or side not in ("outbound", "inbound"):
+            model.findings.errors.append(f"0010 E5: wiring {relative} sits outside outbound/ or inbound/")
             continue
         if path.name.count(".") > 1:
-            continue  # content files such as `welcome.mail.yaml` belong to other proposals
-        doc = yaml.safe_load(path.read_text()) or {}
+            model.findings.warnings.append(f"0010 W6: wiring {relative}: not named <system>.yaml, the file is not read")
+            continue
+        documents = read_yaml(path.read_text(encoding="utf-8"), f"external-systems/{relative}")
+        if len(documents) > 1:
+            raise ModelError(f"external-systems/{relative}: the file has more than one document")
+        doc = documents[0] if documents else {}
         system = str(doc.get("system") or path.stem)
-        target = outbound if side == "outbound" else inbound
+        target = model.outbound if side == "outbound" else model.inbound
         if system in target:
-            errors.append(f"wiring {side}/{path.name}: a second {side} file for {system} (0010 E5)")
+            model.findings.errors.append(f"0010 E5: a second {side} file for {system}")
             continue
         target[system] = doc
-    return outbound, inbound, errors
 
 
-def wiring_dir(model_dir: Path) -> Path | None:
-    for candidate in (model_dir / "external-systems", model_dir.parent / "external-systems"):
-        if candidate.is_dir():
-            return candidate
-    return None
+# --- the plan ---
+
+
+@dataclass(frozen=True)
+class Value:
+    """A value of a request: a FEEL expression or a literal."""
+
+    name: str
+    type: str
+    node: dict | None
+    literal: object = None
+
+
+@dataclass(frozen=True)
+class CallPlan:
+    system: str
+    capability: str
+    method: str
+    path: str
+    params: list[Value]
+    body: list[Value]
+    times: int
+    backoff: float
+    log_response: bool
+
+
+@dataclass
+class SystemPlan:
+    name: str
+    base_url: str = ""
+    base_env: str = ""
+    auth: dict | None = None
+    calls: list[CallPlan] = field(default_factory=list)
+    stubs: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class RoutePlan:
+    name: str
+    system: str
+    capability: str
+    path: str
+    token: dict
+    payload: dict[str, dict]
+    aggregate: Aggregate
+    command: Command
+    status: int
+    idempotent: bool
+
+
+@dataclass(frozen=True)
+class HandlerPlan:
+    name: str
+    delivery: str
+    events: list[Event]
+    calls: list[tuple[str, str]]
+    constraints: list[CompiledRule]
+
+
+@dataclass
+class WiringPlan:
+    systems: list[SystemPlan] = field(default_factory=list)
+    routes: list[RoutePlan] = field(default_factory=list)
+    handlers: list[HandlerPlan] = field(default_factory=list)
+    env_names: list[str] = field(default_factory=list)
+
+
+def _seconds(text) -> float | None:
+    """Of `2s`, `500ms` or `1m`; None for anything else."""
+    match = re.fullmatch(r"\s*([0-9]+(?:\.[0-9]+)?)\s*(ms|s|m)?\s*", str("0" if text is None else text))
+    if match is None:
+        return None
+    return float(match[1]) * {"ms": 0.001, "m": 60.0}.get(match[2], 1.0)
+
+
+def _is_whole(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _told(value) -> str:
+    return json.dumps(value, ensure_ascii=False, default=str) if isinstance(value, (dict, list, bool)) else str(value)
+
+
+class _Wirer:
+    def __init__(self, model: Model) -> None:
+        self.model, self.found, self.plan = model, Findings(), WiringPlan()
+        self.systems: dict[str, ExternalSystem] = {s.name: s for s in model.external_systems}
+
+    def fail(self, code: str, where: str, message: str) -> None:
+        self.found.errors.append(f"0010 {code}: {where}: {message}")
+
+    def warn(self, code: str, where: str, message: str) -> None:
+        self.found.warnings.append(f"0010 {code}: {where}: {message}")
+
+    def record(self, where: str, raw, part: str) -> dict:
+        """A mapping of the file; a key that nothing reads is an error."""
+        out = _record(raw)
+        if raw is not None and not isinstance(raw, dict):
+            self.fail("E10", where, f"{_told(raw)} is no mapping")
+        for key in [k for k in out if k not in _KEYS[part]]:
+            self.fail("E10", where, f'unknown key "{key}"')
+        return out
+
+    def named(self, name: str) -> None:
+        if name not in self.plan.env_names:
+            self.plan.env_names.append(name)
+
+    def env(self, where: str, name) -> str:
+        if name is None:
+            self.fail("E7", where, "env is missing")
+            return ""
+        text = str(name)
+        if len(text) > 40 or _SECRETISH.search(text) or not _ENV_NAME.fullmatch(text):
+            self.fail("E3", where, f"env holds {text[:6]}..., which looks like a value, not an env var name")
+            return ""
+        self.named(text)
+        return text
+
+    def system(self, side: str, name: str) -> ExternalSystem | None:
+        """The system of a file, when the catalog has it and its direction allows the side."""
+        where, system = f"{side}/{name}.yaml", self.systems.get(name)
+        if system is None:
+            self.fail("E1", where, f'"{name}" is not an external-system of the catalog')
+        elif system.direction not in (side, "bidirectional"):
+            self.fail("E1", where, f'"{name}" is {system.direction}, so it has no {side} side')
+        return system
+
+    def values(self, where: str, raw, scope: Scope) -> list[Value]:
+        out = []
+        for name, raw_spec in _record(raw).items():
+            at = f"{where}.{name}"
+            spec = self.record(at, raw_spec, "value")
+            type_ = str(spec.get("type") or "string")
+            if type_ not in _TYPES:
+                self.fail("E7", at, f'the type "{type_}" is not known')
+            if ("from" in spec) == ("value" in spec):
+                self.fail("E8", at, "it needs either from or value")
+                continue
+            if "value" in spec:
+                value = spec["value"]
+                if value is not None and type_ in _TYPES and not same_kind(type_, value):
+                    self.fail("E8", at, f'the value {json.dumps(value, default=str)} is not of the type "{type_}"')
+                out.append(Value(name, type_, None, value))
+                continue
+            node, errors = read(str(spec["from"]), scope)
+            for error in errors:
+                self.fail("E8", at, error)
+            if node is not None and not errors:
+                out.append(Value(name, type_, node))
+        return out
+
+    # --- out ---
+
+    def auth(self, where: str, raw) -> dict | None:
+        if raw in (None, "none"):
+            return None
+        auth = self.record(where, raw, "auth")
+        kind = str(auth.get("kind") or "")
+        if kind not in ("bearer", "basic", "header"):
+            self.fail("E7", where, f'the kind "{kind}" is not bearer, basic or header')
+        if kind == "header" and auth.get("header") is None:
+            self.fail("E7", where, "the kind header needs the name of the header")
+        return {"kind": kind, "env": self.env(where, auth.get("env")), "header": str(auth.get("header") or "")}
+
+    def outbound(self, name: str, raw: dict, scope_for: Callable[[str, str], Scope]) -> None:
+        where, system = f"outbound/{name}.yaml", self.system("outbound", name)
+        if system is None:
+            return
+        doc = self.record(where, raw, "outbound")
+        base = str(doc.get("base-url") or "")
+        variable = _BASE_ENV.fullmatch(base)
+        if variable is None and not base.startswith(("http://", "https://")):
+            self.fail("E7", where, f'the base-url "{base}" is neither an absolute URL nor ${{ENV_NAME}}')
+        plan = SystemPlan(
+            name, "" if variable else base, variable[1] if variable else re.sub(r"[^A-Z0-9]", "_", name.upper()) + "_BASE_URL",
+            self.auth(f"{where} auth", doc.get("auth")))
+        self.named(plan.base_env)
+        for capability, call in _record(doc.get("calls")).items():
+            at = f"{where} {capability}"
+            if capability not in system.capabilities:
+                self.fail("E2", at, f'"{capability}" is no capability of "{name}"')
+            plan.calls.append(self.call(at, name, capability, self.record(at, call, "call"), scope_for(name, capability)))
+        self.plan.systems.append(plan)
+
+    def call(self, at: str, system: str, capability: str, call: dict, scope: Scope) -> CallPlan:
+        method = str(call.get("method") or "POST").upper()
+        if method not in _METHODS:
+            self.fail("E7", at, f'the method "{method}" is not known')
+        path = str(call.get("path") or "/")
+        if not path.startswith("/"):
+            self.fail("E7", at, f'the path "{path}" does not begin with a slash')
+        params = self.values(f"{at} params", call.get("params"), scope)
+        given, holes = _record(call.get("params")), re.findall(r"\{([^{}]*)\}", path)
+        for hole in dict.fromkeys(h for h in holes if h not in given):
+            self.fail("E8", at, f'the path has the hole "{{{hole}}}" without an entry in params')
+        for param in [p for p in given if p not in holes]:
+            self.fail("E8", at, f'params has "{param}", the path has no such hole')
+        body = self.values(f"{at} body", call.get("body"), scope)
+        if body and method in _BODYLESS:
+            self.fail("E7", at, f"{method} has no body")
+        if call.get("retry") is None:
+            self.warn("W2", at, "no retry, one attempt only")
+        retry = self.record(f"{at} retry", call.get("retry"), "retry")
+        times, backoff = retry.get("times", 1), _seconds(retry.get("backoff"))
+        if not _is_whole(times) or times < 1:
+            self.fail("E7", f"{at} retry", f'times is "{_told(times)}", not a whole number from 1')
+            times = 1
+        if backoff is None:
+            self.fail("E7", f"{at} retry", f'the backoff "{retry["backoff"]}" is not like 500ms, 2s or 1m')
+        logged = self.record(f"{at} response", call.get("response"), "response").get("log", False)
+        if not isinstance(logged, bool):
+            self.fail("E7", f"{at} response", f'log is "{_told(logged)}", not true or false')
+        return CallPlan(system, capability, method, path, params, body, times, backoff or 0.0, logged is True)
+
+    # --- in ---
+
+    def route(self, name: str, capabilities: Iterable[str], route_name: str, raw) -> None:
+        at = f"inbound/{name}.yaml {route_name}"
+        route = self.record(at, raw, "route")
+        capability = str(route.get("capability") or "")
+        if capability not in capabilities:
+            self.fail("E2", at, f'"{capability}" is no capability of "{name}"')
+        token = self.record(f"{at} token", route.get("token"), "token")
+        kind = str(token.get("kind") or "")
+        if kind not in ("hmac", "bearer"):
+            self.fail("E7", at, f'the token kind "{kind}" is not hmac or bearer')
+        env = self.env(f"{at} token", token.get("env"))
+        if kind == "hmac" and token.get("header") is None:
+            self.fail("E7", at, "an hmac token needs the name of its header")
+        path = str(route.get("path") or "")
+        if not path.startswith(f"/hooks/{name}/"):
+            self.fail("E7", at, f'the path "{path}" does not sit under /hooks/{name}/')
+        answer = self.record(f"{at} answer", route.get("answer"), "answer")
+        status, idempotent = answer.get("status", 200), answer.get("idempotent", False)
+        if not _is_whole(status) or not 200 <= status <= 299:
+            self.fail("E7", at, f'the answer status "{_told(status)}" is not from 200 to 299')
+            status = 200
+        if not isinstance(idempotent, bool):
+            self.fail("E7", at, f'idempotent is "{_told(idempotent)}", not true or false')
+        if idempotent is not True:
+            self.warn("W3", at, "it answers idempotent: false, so a repeated call sends the command again")
+        target = self.target(at, route.get("command"))
+        payload = None if target is None else self.payload(at, str(route.get("payload") or ""), target[1])
+        if target is not None and payload is not None:
+            self.plan.routes.append(RoutePlan(
+                route_name, name, capability, path,
+                {"kind": kind, "env": env, "header": str(token.get("header") or "Authorization")},
+                payload, *target, status, idempotent is True))
+
+    def target(self, at: str, raw) -> tuple[Aggregate, Command] | None:
+        ref = self.record(f"{at} command", raw, "command")
+        context, name = str(ref.get("boundedContext") or ""), str(ref.get("name") or "")
+        if any(c.name == context and any(q.name == name for q in c.queries) for c in self.model.bounded_contexts):
+            self.fail("E6", at, f'"{name}" is a query, not a command')
+            return None
+        boundary = ref.get("dynamicConsistencyBoundary")
+        found = self.model.command(CommandRef(context, str(ref.get("aggregate") or context), name,
+                                              None if boundary is None else str(boundary)))
+        if found is None:
+            self.fail("E4", at, f'"{name}" is no command of the model')
+        return found
+
+    def payload(self, at: str, source: str, command: Command) -> dict[str, dict] | None:
+        types = scope_of(command.data)
+        try:
+            node = parse(source, contexts=True)
+            if node["t"] != "ctx":
+                raise FeelError("not a FEEL context literal")
+        except FeelError as error:
+            self.fail("E4", at, f"payload: {error}")
+            return None
+        entries = dict(node["entries"])
+        for key, value in entries.items():
+            if not command.data.has(key):
+                self.fail("E4", at, f'the payload has "{key}", which "{command.name}" does not declare')
+            # The body of a foreign system has no schema, so every name of it is open.
+            for message in check(value, {"*": ANY}, types.get(key, "value")):
+                self.fail("E4", at, f"payload {key}: {message}")
+        for declared in command.data:
+            if declared.required and not declared.has_default and declared.name not in entries:
+                self.fail("E4", at, f'the payload misses "{declared.name}", which "{command.name}" requires')
+        return entries
+
+    # --- handlers ---
+
+    def effect_call(self, where: str, system: str, rule: str) -> str | None:
+        """What an external-call side effect runs: the only call of the system, else the one its rule names."""
+        declared = self.systems.get(system)
+        if declared is None:
+            self.fail("E9", where, f'"{system}" is not an external-system of the catalog')
+            return None
+        calls = list(_record(_record(self.model.outbound.get(system)).get("calls"))) or list(declared.capabilities)
+        named = calls if len(calls) == 1 else [c for c in calls if c in rule or c.replace("-", " ") in rule]
+        if len(named) == 1:
+            return named[0]
+        self.fail("E9", where, f'its rule does not tell which call of "{system}" it makes')
+        return None
+
+    def handlers(self) -> dict[tuple[str, str], Scope]:
+        """The handlers, and per call the event fields that every handler making it has."""
+        uses: dict[tuple[str, str], list[Scope]] = {}
+        for handler in self.model.event_handlers:
+            where, events, calls = f'event handler "{handler.name}"', [], []
+            for ref in handler.handles:
+                event = self.model.event(ref)
+                if event is None:
+                    self.fail("E9", where, f'the event "{ref.event}" does not exist')
+                else:
+                    events.append(event)
+            scopes = [scope_of(event.data) for event in events]
+            for effect in handler.side_effects:
+                if effect.type != "external-call":
+                    self.warn("W4", where, f'the side effect "{effect.rule}" of type other is not compiled')
+                    continue
+                capability = self.effect_call(where, effect.external_system, effect.rule)
+                if capability is not None:
+                    calls.append((effect.external_system, capability))
+                    uses.setdefault(calls[-1], []).append(common_scope(scopes))
+            rules = compiled_rules(where, "constraint", handler.constraints, scopes)
+            self.found.add(rules)
+            if calls:
+                self.plan.handlers.append(HandlerPlan(handler.name, handler.delivery, events, calls, rules.rules))
+        return {call: {"event": Type("object", of=common_scope(scopes))} for call, scopes in uses.items()}
+
+    def run(self) -> None:
+        scopes = self.handlers()
+
+        def scope_for(system: str, capability: str) -> Scope:
+            if (system, capability) in scopes:
+                return scopes[system, capability]
+            self.warn("W5", f"outbound/{system}.yaml {capability}", "no event handler makes this call")
+            return {"event": ANY, "command": ANY}
+
+        for name, doc in self.model.outbound.items():
+            self.outbound(name, doc, scope_for)
+        for name, doc in self.model.inbound.items():
+            system = self.system("inbound", name)
+            if system is not None:
+                for route_name, route in _record(self.record(f"inbound/{name}.yaml", doc, "inbound").get("routes")).items():
+                    self.route(name, system.capabilities, route_name, route)
+        for system in self.model.external_systems:
+            planned = next((s for s in self.plan.systems if s.name == system.name), None)
+            wired = {c.capability for c in planned.calls} if planned is not None else set()
+            wired |= {r.capability for r in self.plan.routes if r.system == system.name}
+            stubs = [c for c in system.capabilities if c not in wired]
+            for capability in stubs:
+                self.warn("W1", f'external system "{system.name}"', f'"{capability}" has no call and no route, so it is a stub')
+            if planned is not None:
+                planned.stubs = stubs
+            elif stubs and system.direction != "inbound":
+                self.plan.systems.append(SystemPlan(system.name, stubs=stubs))
+
+
+def plan(model: Model) -> tuple[WiringPlan, Findings]:
+    wirer = _Wirer(model)
+    wirer.run()
+    return wirer.plan, wirer.found
 
 
 def active(model: Model) -> bool:
-    return bool(model.outbound or model.inbound or model.external_systems)
+    found = plan(model)[0]
+    return bool(found.systems or found.routes or found.handlers)
 
 
-def _env_errors(where: str, name) -> list[str]:
-    if name is None:
-        return [f"{where}: env is missing"]
-    text = str(name)
-    if "=" in text or len(text) > 40 or _SECRETISH.search(text) or not _ENV_NAME.match(text):
-        return [f"{where}: env holds {text[:6]}..., which looks like a value, not an env var name (0010 E3)"]
-    return []
+# --- emission ---
 
 
-def _command(model: Model, ref: dict) -> Command | None:
-    aggregate = model.aggregate(str(ref.get("boundedContext")), str(ref.get("aggregate")))
-    if aggregate is None:
-        return None
-    return next((c for c in aggregate.commands if c.name == ref.get("name")), None)
+def call_name(found: WiringPlan, system: str, capability: str) -> str:
+    """The function of a call: its capability, with the system in front when two systems share it."""
+    shared = any(s.name != system and capability in [*(c.capability for c in s.calls), *s.stubs] for s in found.systems)
+    return snake(f"{system}-{capability}" if shared else capability)
 
 
-def _is_query(model: Model, ref: dict) -> bool:
-    context = next((c for c in model.bounded_contexts if c.name == ref.get("boundedContext")), None)
-    return context is not None and any(q.name == ref.get("name") for q in context.queries)
+def _value(value: Value) -> str:
+    if value.node is None:
+        return repr(value.literal)
+    expression = compile_to_python(value.node, lambda name: name)
+    return f"as_{value.type}({expression})" if value.type in ("string", "integer", "number", "boolean") else expression
 
 
-def _context_entries(source: str) -> list[tuple[str, dict]]:
-    node = parse(source)
-    if node.get("t") != "ctx":
-        raise FeelError("the payload must be a FEEL context { field: expression }")
-    return node["entries"]
-
-
-def handler_call(model: Model, handler: EventHandler, effect) -> str | None:
-    """The capability an external-call side effect runs: the system's only call, else the one
-    whose name its rule text spells out."""
-    calls = (model.outbound.get(effect.external_system) or {}).get("calls") or {}
-    if len(calls) == 1:
-        return next(iter(calls))
-    named = [c for c in calls if c in effect.rule or c.replace("-", " ") in effect.rule]
-    return named[0] if len(named) == 1 else None
-
-
-def validate(model: Model) -> list[str]:
-    errors: list[str] = []
-    systems = {s.name: s for s in model.external_systems}
-    for side, wiring in (("outbound", model.outbound), ("inbound", model.inbound)):
-        for name, doc in wiring.items():
-            where = f"{side}/{name}.yaml"
-            system = systems.get(name)
-            if system is None:
-                errors.append(f"{where}: {name} is not an external-system of the catalog (0010 E1)")
-                continue
-            if system.direction not in (side, "bidirectional"):
-                errors.append(f"{where}: {name} is {system.direction}, so it has no {side} side (0010 E1)")
-            if side == "outbound":
-                auth = doc.get("auth") or "none"
-                if isinstance(auth, dict):
-                    if auth.get("kind") not in ("bearer", "basic", "header"):
-                        errors.append(f"{where}: auth kind {auth.get('kind')} is not bearer, basic or header")
-                    errors += _env_errors(f"{where} auth", auth.get("env"))
-                    if auth.get("kind") == "header" and not auth.get("header"):
-                        errors.append(f"{where}: auth kind header needs header:")
-                base = str(doc.get("base-url") or "")
-                if not (base.startswith(("http://", "https://")) or _BASE_ENV.match(base)):
-                    errors.append(f"{where}: base-url must be an absolute URL or ${{ENV_NAME}}")
-                for capability, call in (doc.get("calls") or {}).items():
-                    if capability not in system.capabilities:
-                        errors.append(f"{where}: {capability} is no capability of {name} (0010 E2)")
-                    for field, spec in ((call or {}).get("body") or {}).items():
-                        if not isinstance(spec, dict) or ("from" in spec) == ("value" in spec):
-                            errors.append(f"{where} {capability}: body field {field} needs from or value")
-                            continue
-                        if "from" in spec:
-                            try:
-                                parse(str(spec["from"]))
-                            except FeelError as error:
-                                errors.append(f"{where} {capability}: body field {field}: {error}")
-            else:
-                for route_name, route in (doc.get("routes") or {}).items():
-                    at = f"{where} route {route_name}"
-                    if route.get("capability") not in system.capabilities:
-                        errors.append(f"{at}: capability {route.get('capability')} is none of {name} (0010 E2)")
-                    token = route.get("token") or {}
-                    if token.get("kind") not in ("hmac", "bearer"):
-                        errors.append(f"{at}: token kind must be hmac or bearer")
-                    errors += _env_errors(f"{at} token", token.get("env"))
-                    if token.get("kind") == "hmac" and not token.get("header"):
-                        errors.append(f"{at}: an hmac token needs header:")
-                    if not str(route.get("path") or "").startswith(f"/hooks/{name}/"):
-                        errors.append(f"{at}: the path must sit under /hooks/{name}/")
-                    ref = route.get("command") or {}
-                    if _is_query(model, ref):
-                        errors.append(f"{at}: {ref.get('name')} is a query, not a command (0010 E6)")
-                        continue
-                    command = _command(model, ref)
-                    if command is None:
-                        errors.append(f"{at}: {ref.get('name')} is no command of the model (0010 E4)")
-                        continue
-                    try:
-                        entries = _context_entries(str(route.get("payload") or ""))
-                    except FeelError as error:
-                        errors.append(f"{at}: payload: {error} (0010 E4)")
-                        continue
-                    declared = {f.name for f in command.data}
-                    given = {k for k, _ in entries}
-                    for key in sorted(given - declared):
-                        errors.append(f"{at}: payload produces {key}, which {command.name} does not declare (0010 E4)")
-                    for field in command.data:
-                        if field.required and field.name not in given:
-                            errors.append(f"{at}: payload misses {field.name}, required by {command.name} (0010 E4)")
-    for handler in model.event_handlers:
-        for effect in handler.side_effects:
-            if effect.type != "external-call":
-                continue
-            if effect.external_system not in model.outbound:
-                continue  # an unwired system gets a stub (W1)
-            if handler_call(model, handler, effect) is None:
-                errors.append(f"event handler {handler.name}: cannot tell which call of "
-                              f"{effect.external_system} its side effect makes")
-    return errors
-
-
-def warnings(model: Model) -> list[str]:
-    out: list[str] = []
-    for system in model.external_systems:
-        calls = (model.outbound.get(system.name) or {}).get("calls") or {}
-        routes = {r.get("capability") for r in ((model.inbound.get(system.name) or {}).get("routes") or {}).values()}
-        for capability in system.capabilities:
-            if capability not in calls and capability not in routes:
-                out.append(f"{system.name}: {capability} has no call and no route, so it is a stub (0010 W1)")
-        for capability, call in calls.items():
-            if not (call or {}).get("retry"):
-                out.append(f"{system.name}: {capability} has no retry, one attempt only (0010 W2)")
-    for name, doc in model.inbound.items():
-        for route_name, route in (doc.get("routes") or {}).items():
-            if not (route.get("answer") or {}).get("idempotent"):
-                out.append(f"{name}: route {route_name} answers idempotent: false (0010 W3)")
-    return out
-
-
-def _seconds(text) -> float:
-    match = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*(ms|s|m)?\s*", str(text or "0"))
-    if not match:
-        return 0.0
-    value, unit = float(match.group(1)), match.group(2) or "s"
-    return value / 1000 if unit == "ms" else value * 60 if unit == "m" else value
-
-
-def _value_expr(spec: dict) -> str:
-    if "value" in spec:
-        return repr(spec["value"])
-    expr = compile_to_python(parse(str(spec["from"])), lambda name: name)[0]
-    kind = spec.get("type")
-    caster = {"integer": "_as_int", "number": "_as_float", "string": "_as_str", "boolean": "_as_bool"}.get(kind)
-    return f"{caster}({expr})" if caster else expr
-
-
-def _call_function(system: str, doc: dict, capability: str, call: dict) -> list[str]:
-    base = str(doc.get("base-url") or "")
-    env_base = _BASE_ENV.match(base)
-    base_expr = (f'_env({env_base.group(1)!r})' if env_base
-                 else f'_env({(snake(system).upper() + "_BASE_URL")!r}) or {base!r}')
-    auth = doc.get("auth") if isinstance(doc.get("auth"), dict) else {}
-    retry = call.get("retry") or {}
-    body = call.get("body") or {}
-    fn = snake(capability)
-    lines = [
-        f"def {fn}(event: dict | None = None, command: dict | None = None) -> int:",
-        f'    """{system} {capability}: {call.get("method", "POST")} {call.get("path", "/")}."""',
+def _call_function(found: WiringPlan, system: SystemPlan, call: CallPlan) -> list[str]:
+    declared = [repr(system.name), repr(call.capability), repr(call.method), repr(call.path), repr(system.base_env)]
+    if system.base_url:
+        declared.append(f"base_url={system.base_url!r}")
+    if system.auth is not None:
+        declared.append(f"auth={system.auth!r}")
+    declared += [f"times={call.times}", f"backoff={call.backoff!r}", *(["log_response=True"] if call.log_response else [])]
+    body = ["        None,"] if call.method in _BODYLESS else [
+        "        {", *(f"            {v.name!r}: {_value(v)}," for v in call.body), "        },"]
+    return [
+        "",
+        "",
+        f"def {call_name(found, system.name, call.capability)}"
+        "(event: dict | None = None, command: dict | None = None, key: str | None = None) -> int:",
+        f'    """{system.name} {call.capability}: {call.method} {call.path}."""',
         "    event, command = event or {}, command or {}",
-        "    body = {",
-        *[f"        {k!r}: {_value_expr(v)}," for k, v in body.items()],
-        "    }",
-        f"    path = {call.get('path', '/')!r}.format(**{{**command, **event}})",
-        "    return _send(",
-        f"        {system!r}, {capability!r}, {str(call.get('method', 'POST')).upper()!r},",
-        f"        ({base_expr}).rstrip('/') + path, body,",
-        f"        auth={ {k: auth[k] for k in ('kind', 'env', 'header') if k in auth}!r},",
-        f"        times={int(retry.get('times', 1))}, backoff={_seconds(retry.get('backoff'))!r},",
+        "    return send(",
+        f"        Call({', '.join(declared)}),",
+        "        {" + ", ".join(f"{v.name!r}: {_value(v)}" for v in call.params) + "},",
+        *body,
+        "        key,",
         "    )",
     ]
-    return lines
 
 
-RUNTIME = '''
-# the call's causation id, sent as its Idempotency-Key (1001 M16): a call the handler makes again
-# after a crash carries the same key, so the system sees it once
-_CALL_KEY: contextvars.ContextVar = contextvars.ContextVar("call_key", default=None)
-
-
-class NotWired(RuntimeError):
-    """A catalog capability with no declared call (0010 W1)."""
-
-
-class CallFailed(RuntimeError):
-    """A call that did not succeed (1002 §16): transient only when the receiver could not be
-    reached at all (refused, timed out, no DNS); any answer without 2xx counts."""
-
-    def __init__(self, message: str, answered: bool) -> None:
-        super().__init__(message)
-        self.answered = answered
-        self.transient = not answered
-
-
-def _env(name: str) -> str:
-    return os.environ.get(name, "")
-
-
-def _as_int(value):
-    return None if value is None else int(value)
-
-
-def _as_float(value):
-    return None if value is None else float(value)
-
-
-def _as_str(value):
-    return None if value is None else str(value)
-
-
-def _as_bool(value):
-    return None if value is None else bool(value)
-
-
-def _headers(auth: dict) -> dict:
-    headers = {"Content-Type": "application/json", "Accept": "application/json"}
-    kind = auth.get("kind")
-    secret = _env(auth.get("env", "")) if kind else ""
-    if kind and not secret:
-        print(f"external call: {auth.get('env')} is not set, sending without credentials", flush=True)
-    if kind == "bearer":
-        headers["Authorization"] = f"Bearer {secret}"
-    elif kind == "basic":
-        headers["Authorization"] = "Basic " + base64.b64encode(secret.encode()).decode()
-    elif kind == "header":
-        headers[auth["header"]] = secret
-    key = _CALL_KEY.get()
-    if key is not None:
-        headers["Idempotency-Key"] = key
-    return headers
-
-
-def _send(system: str, capability: str, method: str, url: str, body: dict, auth: dict,
-          times: int, backoff: float) -> int:
-    """The HTTP request with the declared retry; every attempt is one structured log line."""
-    data = json.dumps(body).encode()
-    last, answered = "", False
-    for attempt in range(1, max(times, 1) + 1):
-        request = urllib.request.Request(url, data=data, method=method, headers=_headers(auth))
-        status, line = 0, {"externalCall": f"{system}.{capability}", "attempt": attempt}
-        try:
-            with urllib.request.urlopen(request, timeout=OUTBOUND_TIMEOUT_MS / 1000) as response:
-                status, answer = response.status, response.read()
-        except urllib.error.HTTPError as error:
-            status, answer = error.code, error.read()
-        except (urllib.error.URLError, OSError) as error:
-            last = str(error)
-        if status:
-            answered = True
-            _log(line | {"status": status, "answer": answer.decode("utf-8", "replace")})
-        else:
-            _log(line | {"status": 0, "error": last})
-        if 200 <= status < 300:
-            return status
-        if status:
-            last = f"HTTP {status}"
-        if attempt < times:
-            time.sleep(backoff * attempt)
-    raise CallFailed(f"{system}.{capability} failed after {max(times, 1)} attempt(s): {last}", answered)
-
-
-def _log(line: dict) -> None:
-    print(json.dumps(line), flush=True)
-
-
-def run_effects(handler: str, effects: list, event: dict, key=None) -> None:
-    """Each effect's call, under the key `key(index)` (the call's causation id); a failed call is
-    retried by the handler, then raised for the subscription's failure rule, never swallowed."""
-    for index, effect in enumerate(effects):
-        token = _CALL_KEY.set(None if key is None else key(index))
-        try:
-            _effect_rounds(handler, effect, event)
-        finally:
-            _CALL_KEY.reset(token)
-
-
-def _effect_rounds(handler: str, effect, event: dict) -> None:
-    answered = False
-    for round_ in range(1, HANDLER_ROUNDS + 1):
-        try:
-            effect(event=event)
-            return
-        except NotWired as error:
-            _log({"handler": handler, "error": str(error)})
-            return
-        except CallFailed as error:
-            _log({"handler": handler, "round": round_, "of": HANDLER_ROUNDS, "error": str(error)})
-            answered = answered or error.answered
-            if round_ == HANDLER_ROUNDS:
-                raise CallFailed(str(error), answered) from error
-            time.sleep(1.0)
-
-
-def signature_ok(kind: str, env: str, header_value: str | None, raw: bytes) -> bool:
-    """hmac: hex SHA-256 of the raw body under the secret (a `sha256=` prefix is accepted);
-    bearer: the Authorization header carries the secret. A missing secret refuses everything."""
-    secret = _env(env)
-    if not secret or not header_value:
-        return False
-    if kind == "bearer":
-        given = header_value[7:] if header_value.startswith("Bearer ") else ""
-        return hmac.compare_digest(given.encode(), secret.encode())
-    given = header_value[7:] if header_value.startswith("sha256=") else header_value
-    expected = hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(given.strip().lower(), expected)
-
-
-def fingerprint(path: str, raw: bytes) -> str:
-    return hashlib.sha256(path.encode() + b"\\n" + raw).hexdigest()
-'''
+def _identity(route: RoutePlan) -> str:
+    return "id" if route.aggregate.free else route.aggregate.identity_field
 
 
 def module_source(model: Model) -> str:
     """`shared/external.py`: Django-free and store-free, shared by both targets."""
-    lines = [
-        '"""External systems (proposal 0010): typed outbound calls, stubs for unwired',
-        "capabilities, the event handlers that make the calls after the commit, and the inbound",
-        'routes. Generated from the model and its wiring files; do not edit."""',
-        "",
-        "from __future__ import annotations",
-        "",
-        "import base64",
-        "import contextvars",
-        "import hashlib",
-        "import hmac",
-        "import json",
-        "import os",
-        "import time",
-        "import urllib.error",
-        "import urllib.request",
-        "",
-        f"HANDLER_ROUNDS = {HANDLER_ROUNDS}",
-        "OUTBOUND_TIMEOUT_MS = 10_000",
-    ]
-    lines += RUNTIME.split("\n")
-    for system in model.external_systems:
-        doc = model.outbound.get(system.name) or {}
-        calls = doc.get("calls") or {}
-        routes = {r.get("capability") for r in ((model.inbound.get(system.name) or {}).get("routes") or {}).values()}
-        lines += ["", f"# --- {system.name} ({system.direction}) " + "-" * max(4, 70 - len(system.name))]
-        for capability in system.capabilities:
-            if capability in calls:
-                lines += ["", ""] + _call_function(system.name, doc, capability, calls[capability] or {})
-            elif capability not in routes:
-                lines += [
-                    "",
-                    "",
-                    f"def {snake(capability)}(event: dict | None = None, command: dict | None = None) -> int:",
-                    f'    raise NotWired("{system.name}.{capability} is not wired: declare a call in '
-                    f'external-systems/outbound/{system.name}.yaml")',
-                ]
-    lines += ["", "", "HANDLERS = ["]
-    for handler in model.event_handlers:
-        effects = []
-        for effect in handler.side_effects:
-            if effect.type != "external-call" or effect.external_system is None:
-                continue
-            capability = handler_call(model, handler, effect)
-            if capability is None:
-                system = next((s for s in model.external_systems if s.name == effect.external_system), None)
-                capability = system.capabilities[0] if system and system.capabilities else None
-            if capability is not None:
-                effects.append(snake(capability))
-        if not effects:
-            continue
+    found = plan(model)[0]
+    lines: list[str] = []
+    for system in found.systems:
+        for call in system.calls:
+            lines += _call_function(found, system, call)
+        for stub in system.stubs:
+            lines += [
+                "",
+                "",
+                f"def {call_name(found, system.name, stub)}"
+                "(event: dict | None = None, command: dict | None = None, key: str | None = None) -> int:",
+                f'    raise NotWired("{system.name}.{stub} is not wired: declare a call in '
+                f'external-systems/outbound/{system.name}.yaml")',
+            ]
+    lines += ["", "", "HANDLERS: list[dict] = ["]
+    for handler in found.handlers:
+        tests = [f"            ({rule.name!r}, lambda event: {compile_predicate(rule.node, lambda name: f'event.get({name!r})')}),"
+                 for rule in handler.constraints]
         lines += [
             "    {",
             f'        "name": {handler.name!r},',
             f'        "delivery": {handler.delivery!r},',
-            f'        "events": {sorted({h.event for h in handler.handles})!r},',
-            f'        "run": lambda name, data, key=None: run_effects({handler.name!r}, [{", ".join(effects)}], data, key),',
+            f'        "events": {sorted({event.type for event in handler.events})!r},',
+            *(['        "constraints": [', *tests, "        ],"] if tests else ['        "constraints": [],']),
+            f'        "effects": [{", ".join(call_name(found, *call) for call in handler.calls)}],',
             "    },",
         ]
-    lines += ["]", "", "ROUTES = ["]
-    for system, doc in model.inbound.items():
-        for route_name, route in (doc.get("routes") or {}).items():
-            entries = _context_entries(str(route.get("payload")))
-            mapped = ", ".join(
-                f"{k!r}: " + compile_to_python(v, lambda name: f"body.get({name!r})")[0] for k, v in entries
-            )
-            token = route.get("token") or {}
-            answer = route.get("answer") or {}
-            lines += [
-                "    {",
-                f'        "name": {route_name!r},',
-                f'        "system": {system!r},',
-                f'        "capability": {route.get("capability")!r},',
-                f'        "path": {str(route.get("path")).lstrip("/")!r},',
-                f'        "token": {{"kind": {token.get("kind")!r}, "env": {token.get("env")!r}, '
-                f'"header": {token.get("header", "Authorization")!r}}},',
-                f'        "payload": lambda body: {{{mapped}}},',
-                f'        "command": {route["command"]["name"]!r},',
-                f'        "identity": {_route_identity(model, route["command"])!r},',
-                f'        "status": {int(answer.get("status", 200))},',
-                f'        "idempotent": {bool(answer.get("idempotent"))!r},',
-                "    },",
-            ]
-    lines.append("]")
-    return "\n".join(lines) + "\n"
-
-
-def _route_identity(model: Model, command: dict) -> str:
-    aggregate = model.aggregate(str(command.get("boundedContext")), str(command.get("aggregate")))
-    return aggregate.identity_field if aggregate else "id"
+    lines += ["]", "", "ROUTES: list[dict] = ["]
+    for route in found.routes:
+        fields = {f.name: f for f in route.command.data}
+        mapped = compile_mapping(route.payload.items(), fields, lambda name: f"feel.path(body, {name!r})")
+        lines += [
+            "    {",
+            f'        "name": {route.name!r},',
+            f'        "system": {route.system!r},',
+            f'        "capability": {route.capability!r},',
+            f'        "path": {route.path.lstrip("/")!r},',
+            f'        "token": {route.token!r},',
+            f'        "payload": lambda body: {mapped},',
+            f'        "command": {route.command.name!r},',
+            f'        "context": {route.command.bounded_context!r},',
+            f'        "identity": {_identity(route)!r},',
+            f'        "status": {route.status},',
+            f'        "idempotent": {route.idempotent!r},',
+            "    },",
+        ]
+    return _SOURCE + "\n".join([*lines, "]"]) + "\n"
 
 
 def env_names(model: Model) -> list[str]:
-    names: list[str] = []
-    for system, doc in model.outbound.items():
-        base = _BASE_ENV.match(str(doc.get("base-url") or ""))
-        names.append(base.group(1) if base else snake(system).upper() + "_BASE_URL")
-        auth = doc.get("auth")
-        if isinstance(auth, dict) and auth.get("env"):
-            names.append(str(auth["env"]))
-    for doc in model.inbound.values():
-        for route in (doc.get("routes") or {}).values():
-            env = (route.get("token") or {}).get("env")
-            if env:
-                names.append(str(env))
-    return list(dict.fromkeys(names))
+    return plan(model)[0].env_names
 
 
 def route_commands(model: Model) -> list[Command]:
-    seen: dict[str, Command] = {}
-    for doc in model.inbound.values():
-        for route in (doc.get("routes") or {}).values():
-            command = _command(model, route.get("command") or {})
-            if command is not None:
-                seen.setdefault(command.name, command)
+    seen = {(r.command.bounded_context, r.command.name): r.command for r in plan(model)[0].routes}
     return list(seen.values())
 
 
 def handler_names(model: Model) -> list[str]:
-    return [h.name for h in model.event_handlers
-            if any(e.type == "external-call" and e.external_system for e in h.side_effects)]
+    return [handler.name for handler in plan(model)[0].handlers]
 
 
 def catalog(model: Model) -> list[dict]:
-    out = []
+    """1003 section 2: per system what each capability is wired to, so a reader sees every door the domain has."""
+    found, out = plan(model)[0], []
     for system in model.external_systems:
-        calls = (model.outbound.get(system.name) or {}).get("calls") or {}
-        routes = {r.get("capability"): r for r in ((model.inbound.get(system.name) or {}).get("routes") or {}).values()}
-        capabilities = []
-        for capability in system.capabilities:
-            if capability in calls:
-                call = calls[capability] or {}
-                capabilities.append({"name": capability, "wired": "call",
-                                     "method": str(call.get("method", "POST")).upper(), "path": call.get("path")})
-            elif capability in routes:
-                capabilities.append({"name": capability, "wired": "route", "method": "POST",
-                                     "path": routes[capability].get("path")})
+        calls = {c.capability: c for s in found.systems if s.name == system.name for c in s.calls}
+        routes = [r for r in found.routes if r.system == system.name]
+        capabilities: list[dict] = []
+        for name in system.capabilities:
+            call, route = calls.get(name), next((r for r in routes if r.capability == name), None)
+            if call is not None:
+                capabilities.append({"name": name, "wired": "call", "method": call.method, "path": call.path})
+            elif route is not None:
+                capabilities.append({"name": name, "wired": "route", "method": "POST", "path": route.path})
             else:
-                capabilities.append({"name": capability, "wired": "stub"})
-        out.append({"name": system.name, "direction": system.direction, "category": system.category,
-                    "capabilities": capabilities})
+                capabilities.append({"name": name, "wired": "stub"})
+        out.append({"name": system.name, "direction": system.direction, "category": system.category, "capabilities": capabilities,
+                    "routes": [{"capability": r.capability, "path": r.path, "command": r.command.name} for r in routes]})
     return out
 
 
@@ -528,14 +576,12 @@ payload mapping builds one command, and the aggregate decides. The outside never
 
 from __future__ import annotations
 
-import json
-
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 
-from shared import external
-from shared.errors import DomainViolation
+from shared import external, inputs, reaction
+from shared.errors import unauthorized
 from shared.runtime import get_app
 from shared.workers import remember, seen
 
@@ -548,33 +594,19 @@ def _view(route: dict):
     @csrf_exempt
     @require_http_methods(["POST"])
     def view(request):
-        token = route["token"]
-        if not external.signature_ok(token["kind"], token["env"], request.headers.get(token["header"]), request.body):
-            return JsonResponse({"error": "UNAUTHORIZED", "message": "bad or missing token",
-                                 "details": {"errorCode": "UNAUTHORIZED"}}, status=401)
-        try:
-            body = json.loads(request.body.decode() or "{}")
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            body = None
-        if not isinstance(body, dict):
-            return JsonResponse({"error": "INVALID_INPUT", "message": "the body must be a JSON object",
-                                 "details": {"errorCode": "INVALID_INPUT"}}, status=400)
-        fingerprint = external.fingerprint(route["path"], request.body)
-        if route["idempotent"]:
-            answer = seen(fingerprint)
-            if answer is not None:
-                return JsonResponse(answer, status=route["status"])
-        try:
-            data = route["payload"](body)
-            result = DISPATCH[route["command"]](get_app(), data)
-        except DomainViolation as error:
-            return JsonResponse({"error": "CONFLICT", "message": str(error), "details": error.details()}, status=409)
-        except (TypeError, ValueError) as error:
-            return JsonResponse({"error": "INVALID_INPUT", "message": str(error), "details": {"errorCode": "INVALID_INPUT"}},
-                                status=400)
-        # a mutate answers like its HTTP route: the id of the aggregate it changed
-        answer = {"id": result if isinstance(result, str) else str(data.get(route["identity"], ""))}
-        if route["idempotent"]:
+        token, raw = route["token"], inputs.raw_body(request.environ)
+        if not external.signature_ok(token["kind"], token["env"], request.headers.get(token["header"]), raw):
+            raise unauthorized()
+        body = inputs.parse_body(raw)
+        send = DISPATCH[route["context"], route["command"]]
+        if not route["idempotent"]:
+            return JsonResponse({route["identity"]: send(get_app(), route["payload"](body))}, status=route["status"])
+        fingerprint = external.fingerprint(route["path"], raw)
+        answer = seen(fingerprint)
+        if answer is None:
+            # named like a command of a reaction: a repeat whose answer was not kept finds its own events
+            with reaction.caused_by(external.inbound_causation(fingerprint)):
+                answer = {route["identity"]: send(get_app(), route["payload"](body))}
             remember(fingerprint, answer)
         return JsonResponse(answer, status=route["status"])
 

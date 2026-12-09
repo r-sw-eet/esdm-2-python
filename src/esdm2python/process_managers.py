@@ -1,197 +1,297 @@
 """Proposal 0006: process managers, generator side.
 
-Validates each FEEL process manager (E1-E8, the v1 scope of §9) and renders
-`process_managers.py`, the definitions the emitted engine (`shared/pm_engine.py`, a verbatim
-copy of `runtime/process_manager.py`) runs. Command dispatch and the store are per target.
+Validates each FEEL process manager and renders `process_managers.py`, the definitions the emitted
+engine runs (`shared/process_manager.py` and `shared/process_engine.py`, verbatim copies of `runtime/`).
 """
 
 from __future__ import annotations
 
+import copy
+from dataclasses import dataclass, field
 from pathlib import Path
 
-from .feel import FeelError, compile_to_python, parse, type_errors
-from .model import Command, Model, ProcessManager, Reaction
+from .feel import FeelError, Scope, Type, check, compile_mapping, compile_predicate, compile_to_python, parse, scope_of
+from .lifecycle import Lifecycle
+from .model import Aggregate, Command, Event, EventRef, Findings, Model, ProcessManager, Reaction
 from .queries import _literal
 
-ENGINE_SOURCE = (Path(__file__).resolve().parent / "runtime" / "process_manager.py").read_text()
-_ENTRIES = {"condition", "set", "emit"}
+_RUNTIME = Path(__file__).resolve().parent / "runtime"
+CORE_SOURCE = (_RUNTIME / "process_manager.py").read_text()
+ENGINE_SOURCE = (_RUNTIME / "process_engine.py").read_text()
+_UNITS = ("seconds", "minutes", "hours", "days", "weeks", "months", "years")
+
+
+@dataclass
+class ReactionPlan:
+    """A reaction with its rule, checked."""
+
+    event: Event | None
+    reaction: Reaction
+    condition: dict | None = None
+    set: dict[str, dict] = field(default_factory=dict)
+    emits: list[tuple[Aggregate, Command, dict]] = field(default_factory=list)
+
+
+@dataclass
+class ProcessPlan:
+    pm: ProcessManager
+    starts: list[Event] = field(default_factory=list)
+    feed: list[Event] = field(default_factory=list)
+    reactions: list[ReactionPlan] = field(default_factory=list)
+    ends: list[dict] = field(default_factory=list)
+
+
+def _context(node: dict, what: str) -> dict[str, dict]:
+    if node["t"] != "ctx":
+        raise FeelError(f"{what} is not a FEEL context literal")
+    return dict(node["entries"])
+
+
+def _is_emit(node: dict) -> bool:
+    """A payload, `null` for no command, or `if` over both, at any depth (0006 section 1)."""
+    return node["t"] in ("ctx", "null") or node["t"] == "cond" and _is_emit(node["a"]) and _is_emit(node["b"])
+
+
+def _admitted_again(aggregate: Aggregate, command: Command) -> bool:
+    """Whether the state a command leaves its aggregate in admits the same command once more."""
+    machine = aggregate.state_machine
+    if machine is None:
+        return True
+    allowed = machine.admitted_in(command.name)
+    states = allowed
+    for event in command.publishes:
+        target = machine.transition_target(event)
+        states = states if target is None else (target,)
+    return any(state in allowed for state in states)
+
+
+class _Planner:
+    def __init__(self, pm: ProcessManager, model: Model) -> None:
+        self.pm, self.model = pm, model
+        self.found = Findings()
+        self.plan = ProcessPlan(pm)
+        self.state = scope_of(pm.state)
+        self.read: list[tuple[dict, str, Event | None]] = []
+
+    def error(self, code: str, message: str) -> None:
+        self.found.errors.append(f'0006 {code}: process manager "{self.pm.name}": {message}')
+
+    def warning(self, code: str, message: str) -> None:
+        self.found.warnings.append(f'0006 {code}: process manager "{self.pm.name}": {message}')
+
+    def event(self, ref: EventRef) -> Event | None:
+        event = self.model.event(ref)
+        if event is None:
+            self.error("E1", f'event "{ref.event}" does not exist')
+            return None
+        correlated = event.data.field(self.pm.correlation_field)
+        if correlated is None:
+            self.error("E1", f'"{self.pm.correlation_field}" is not a data property of "{event.name}"')
+        elif not correlated.required:
+            self.error("E1", f'"{self.pm.correlation_field}" is not required in "{event.name}"')
+        if event not in self.plan.feed:
+            self.plan.feed.append(event)
+        return event
+
+    def scope(self, event: Event | None, without: str | None = None) -> Scope:
+        """The names of a rule: the state, and the event where one triggers it."""
+        state = {name: type_ for name, type_ in self.state.items() if name != without}
+        return {"state": Type("object", of=state), **({} if event is None else {"event": Type("object", of=scope_of(event.data))})}
+
+    def bind(self, node: dict, where: str, event: Event | None, code: str, wanted: Type | str) -> None:
+        self.read.append((node, where, event))
+        for message in check(node, self.scope(event), wanted):
+            # A name that is not there has its own code; what a rule gives belongs to the rule.
+            own = "E7" if code == "E5" and message.startswith("unknown field") else code
+            self.error(own, f"{where}: {message}")
+
+    def timers(self) -> None:
+        for timer in self.pm.timers:
+            if timer.at is not None:
+                source = self.pm.state.field(timer.at)
+                if source is None or source.json_type != "string" or source.format != "date-time":
+                    self.error("E3", f'timer "{timer.name}" reads "{timer.at}", not a date-time string')
+            if timer.after_unit is not None and timer.after_unit not in _UNITS:
+                self.error("E3", f'timer "{timer.name}" has the unit "{timer.after_unit}"')
+
+    def payload(self, value: dict, where: str, event: Event | None, command: Command) -> None:
+        if value["t"] == "null":
+            return
+        if value["t"] == "cond":
+            self.bind(value["c"], f"{where}: emit {command.name}", event, "E7", "predicate")
+            self.payload(value["a"], where, event, command)
+            self.payload(value["b"], where, event, command)
+            return
+        types, given = scope_of(command.data), dict(value["entries"])
+        for name, node in given.items():
+            if not command.data.has(name):
+                self.error("E6", f'{where}: "{name}" is not a field of "{command.name}"')
+            self.bind(node, f"{where}: {command.name}.{name}", event, "E7", types.get(name, "value"))
+        for declared in command.data:
+            if declared.required and not declared.has_default and declared.name not in given:
+                self.error("E6", f'{where}: "{command.name}" needs "{declared.name}"')
+
+    def rule(self, plan: ReactionPlan, where: str) -> None:
+        reaction, event = plan.reaction, plan.event
+        entries = _context(parse(reaction.rule, contexts=True), "the rule")
+        for key, value in entries.items():
+            if key == "condition":
+                plan.condition = value
+                self.bind(value, f"{where}: condition", event, "E5", "predicate")
+            elif key == "set":
+                plan.set = _context(value, "set")
+                for name, node in plan.set.items():
+                    if name not in self.state:
+                        self.error("E5", f'{where}: set names "{name}", not a state property')
+                    self.bind(node, f"{where}: set {name}", event, "E7", self.state.get(name, "value"))
+            elif key == "emit":
+                emit = _context(value, "emit")
+                if sorted(emit) != sorted(ref.command for ref in reaction.emits):
+                    self.error("E6", f"{where}: emit keys are not exactly the emits commands")
+                for ref in reaction.emits:
+                    target, sent = self.model.command(ref), emit.get(ref.command)
+                    if target is None:
+                        self.error("E6", f'{where}: command "{ref.command}" does not exist')
+                    if target is None or sent is None:
+                        continue
+                    if not _is_emit(sent):
+                        raise FeelError('an emit value is a context, null, or "if c then ... else ..." of both')
+                    self.payload(sent, where, event, target[1])
+                    plan.emits.append((*target, sent))
+            else:
+                self.error("E5", f'{where}: "{key}" is not condition, set or emit')
+        if reaction.emits and "emit" not in entries:
+            names = ", ".join(f'"{ref.command}"' for ref in reaction.emits)
+            self.error("E6", f"{where}: the rule has no emit entry for {names}")
+
+    def reactions(self) -> None:
+        declared, triggers = {t.name for t in self.pm.timers}, set()
+        for reaction in self.pm.reactions:
+            event = self.event(reaction.event) if reaction.event is not None else None
+            trigger = f"event:{event.type}" if event is not None else f"timer:{reaction.timer}"
+            if trigger in triggers:
+                self.error("E4", f"trigger {trigger} appears in more than one reaction")
+            triggers.add(trigger)
+            for name in (*([] if reaction.timer is None else [reaction.timer]), *reaction.set_timers, *reaction.cancel_timers):
+                if name not in declared:
+                    self.error("E2", f'timer "{name}" is not declared')
+            plan = ReactionPlan(event, reaction)
+            try:
+                self.rule(plan, f"reaction on {trigger}")
+            except FeelError as error:
+                self.error("E5", f"reaction on {trigger}: {error}")
+                continue
+            self.plan.reactions.append(plan)
+
+    def ends(self) -> None:
+        for end in self.pm.ends_when:
+            try:
+                node = parse(end.rule)
+            except FeelError as error:
+                self.error("E8", f"endsWhen {end.name}: {error}")
+                continue
+            self.bind(node, f"endsWhen {end.name}", None, "E8", "predicate")
+            self.plan.ends.append(node)
+
+    def never_set(self) -> None:
+        """A state property that nothing sets is null for ever, so no rule and no timer may read it."""
+        given = {self.pm.correlation_field, *(name for r in self.plan.reactions for name in r.set)}
+        for name in [f.name for f in self.pm.state if not f.has_default and f.name not in given]:
+            # A check leaves what it found in the node, so these get a copy.
+            places = [where for node, where, event in self.read
+                      if not check(copy.deepcopy(node), self.scope(event))
+                      and check(copy.deepcopy(node), self.scope(event, without=name))]
+            places += [f'timer "{t.name}"' for t in self.pm.timers if t.at == name]
+            for where in dict.fromkeys(places):
+                self.error("E10", f'{where}: no reaction sets "{name}" and it has no default')
+
+    def advice(self) -> None:
+        reactions = self.plan.reactions
+        for start in self.plan.starts:
+            if not any(r.event == start for r in reactions):
+                self.warning("W1", f"start event {start.type} has no reaction")
+        for timer in self.pm.timers:
+            if not any(timer.name in r.set_timers for r in self.pm.reactions) \
+                    or not any(r.timer == timer.name for r in self.pm.reactions):
+                self.warning("W2", f'timer "{timer.name}" is never armed or never handled')
+        for aggregate, command, _ in [emit for r in reactions for emit in r.emits]:
+            if command.lifecycle is Lifecycle.CREATE:  # a repeated create meets its own stream, so the store refuses it
+                continue
+            if aggregate.state_machine is None:
+                self.warning("W3", f'"{command.name}" may apply twice: its aggregate has no state machine')
+            elif _admitted_again(aggregate, command):
+                self.warning("W3", f'"{command.name}" may apply twice: its own target state admits it again')
+        if self.pm.correlation_field not in self.state:
+            self.warning("W4", f'the state does not declare "{self.pm.correlation_field}"')
+
+    def run(self) -> None:
+        if self.pm.delivery != "at-least-once" or self.pm.idempotency_owner != "self":
+            self.error("E9", "only deliveryGuarantee at-least-once with idempotency.owner self is compiled")
+        if self.pm.correlation_source != "event-field":
+            self.error("E9", "only correlatedBy.source event-field is known")
+        self.plan.starts = [event for ref in self.pm.starts_when if (event := self.event(ref)) is not None]
+        self.timers()
+        self.reactions()
+        self.ends()
+        self.never_set()
+        self.advice()
+
+
+def plan(pm: ProcessManager, model: Model) -> tuple[ProcessPlan | None, Findings]:
+    """Resolves a process manager and runs the validation of 0006. A prose one gets no plan."""
+    planner = _Planner(pm, model)
+    if not pm.feel:
+        planner.warning("W5", "its rules are prose, so it is not compiled")
+        return None, planner.found
+    planner.run()
+    return planner.plan, planner.found
 
 
 def active(model: Model) -> list[ProcessManager]:
     return [pm for pm in model.process_managers if pm.feel]
 
 
-def warnings(model: Model) -> list[str]:
-    out = [f"process manager {pm.name}: its rules are prose, so it is skipped (0006 §9)"
-           for pm in model.process_managers if not pm.feel]
-    for pm in active(model):
-        for start in pm.starts_when:
-            if not any(r.event == start for r in pm.reactions):
-                out.append(f"process manager {pm.name}: start event {start.event} has no reaction (0006 W1)")
-        for timer in pm.timers:
-            armed = any(timer.name in r.set_timers for r in pm.reactions)
-            handled = any(r.timer == timer.name for r in pm.reactions)
-            if not armed or not handled:
-                out.append(f"process manager {pm.name}: timer {timer.name} is never armed or never handled (0006 W2)")
-        if not pm.state.has(pm.correlation_field):
-            out.append(f"process manager {pm.name}: the state does not declare {pm.correlation_field} (0006 W4)")
-    return out
+def plans(model: Model) -> list[ProcessPlan]:
+    """The process managers of a checked model."""
+    return [found for pm in model.process_managers if (found := plan(pm, model)[0]) is not None]
 
 
-def _rule(reaction: Reaction) -> dict:
-    node = parse(reaction.rule)
-    if node.get("t") != "ctx":
-        raise FeelError("a reaction rule must be a FEEL context { condition, set, emit } (0006 E5)")
-    return dict(node["entries"])
-
-
-def _free(node, scope=frozenset()) -> list[tuple[str, str | None]]:
-    """(root, property) pairs of every free identifier; property is set for `root.x` paths."""
-    found: list[tuple[str, str | None]] = []
-    if isinstance(node, dict):
-        t = node.get("t")
-        if t == "path" and node["target"].get("t") == "id" and node["target"]["name"] not in scope:
-            return [(node["target"]["name"], node["property"])]
-        if t == "id":
-            return [] if node["name"] in scope else [(node["name"], None)]
-        if t == "quant":
-            return _free(node["collection"], scope) + _free(node["predicate"], scope | {node["variable"]})
-        if t == "ctx":
-            return [pair for _, value in node["entries"] for pair in _free(value, scope)]
-        for value in node.values():
-            found += _free(value, scope)
-    elif isinstance(node, (list, tuple)):
-        for value in node:
-            found += _free(value, scope)
-    return found
-
-
-def _command(model: Model, ref) -> Command | None:
-    aggregate = model.aggregate(ref.bounded_context, ref.aggregate)
-    return next((c for c in aggregate.commands if c.name == ref.command), None) if aggregate else None
-
-
-def _event_fields(model: Model, ref) -> set[str] | None:
-    types = _event_types(model, ref)
-    return None if types is None else set(types)
-
-
-def _event_types(model: Model, ref) -> dict[str, str] | None:
-    aggregate = model.aggregate(ref.bounded_context, ref.aggregate)
-    event = aggregate.event(ref.event) if aggregate else None
-    return {f.name: f.json_type for f in event.data} if event else None
-
-
-def validate(model: Model) -> list[str]:
-    errors: list[str] = []
-    for pm in active(model):
-        prefix = f"process manager {pm.name}"
-        if pm.delivery != "at-least-once" or pm.idempotency_owner != "self":
-            errors.append(f"{prefix}: v1 compiles at-least-once with idempotency.owner self only (0006 §9)")
-        state = {f.name for f in pm.state}
-        state_types = {f"state.{f.name}": f.json_type for f in pm.state}
-        timers = {t.name for t in pm.timers}
-        triggers = [r.event or r.timer for r in pm.reactions]
-        for trigger in {str(t) for t in triggers if triggers.count(t) > 1}:
-            errors.append(f"{prefix}: the trigger {trigger} appears in more than one reaction (0006 E4)")
-        for ref in {*pm.starts_when, *(r.event for r in pm.reactions if r.event)}:
-            fields = _event_fields(model, ref)
-            if fields is None:
-                errors.append(f"{prefix}: unknown event {ref.aggregate}/{ref.event}")
-            elif pm.correlation_field not in fields:
-                errors.append(f"{prefix}: {pm.correlation_field} is not a field of {ref.event} (0006 E1)")
-        for timer in pm.timers:
-            if timer.at is not None:
-                field = pm.state.field(timer.at)
-                if field is None or field.json_type != "string" or field.format != "date-time":
-                    errors.append(f"{prefix}: timer {timer.name} reads {timer.at}, not a date-time state property (0006 E3)")
-        for reaction in pm.reactions:
-            for name in (*reaction.set_timers, *reaction.cancel_timers, *([reaction.timer] if reaction.timer else [])):
-                if name not in timers:
-                    errors.append(f"{prefix}: timer {name} is not declared (0006 E2)")
-            trigger = reaction.event.event if reaction.event else f"timer {reaction.timer}"
-            try:
-                entries = _rule(reaction)
-            except FeelError as error:
-                errors.append(f"{prefix}, reaction to {trigger}: {error}")
-                continue
-            for key in set(entries) - _ENTRIES:
-                errors.append(f"{prefix}, reaction to {trigger}: unknown entry {key} (0006 E5)")
-            if "set" in entries:
-                if entries["set"].get("t") != "ctx":
-                    errors.append(f"{prefix}, reaction to {trigger}: set must be a context (0006 E5)")
-                else:
-                    for name, _ in entries["set"]["entries"]:
-                        if name not in state:
-                            errors.append(f"{prefix}, reaction to {trigger}: set names {name}, not a state property (0006 E5)")
-            emitted = [e.command for e in reaction.emits]
-            if "emit" in entries or emitted:
-                keys = [k for k, _ in entries["emit"]["entries"]] if entries.get("emit", {}).get("t") == "ctx" else []
-                if sorted(keys) != sorted(emitted):
-                    errors.append(f"{prefix}, reaction to {trigger}: emit keys are not the emitted commands (0006 E6)")
-                for ref in reaction.emits:
-                    command = _command(model, ref)
-                    if command is None:
-                        errors.append(f"{prefix}, reaction to {trigger}: unknown command {ref.command} (0006 E6)")
-                        continue
-                    value = dict(entries["emit"]["entries"]).get(ref.command) if keys else None
-                    if value is not None and value.get("t") == "ctx":
-                        declared = {f.name for f in command.data}
-                        given = {k for k, _ in value["entries"]}
-                        for key in sorted(given - declared):
-                            errors.append(f"{prefix}: {ref.command} has no field {key} (0006 E6)")
-                        for field in command.data:
-                            if field.required and field.name not in given:
-                                errors.append(f"{prefix}: the mapping for {ref.command} misses {field.name} (0006 E6)")
-            fields = _event_fields(model, reaction.event) if reaction.event else None
-            event_types = (_event_types(model, reaction.event) or {}) if reaction.event else {}
-            types = {**state_types, **{f"event.{name}": kind for name, kind in event_types.items()}}
-            for value in entries.values():
-                errors += [f"{prefix}, reaction to {trigger}: {e} (0006 E7)" for e in type_errors(value, types)]
-            for root, prop in _free(list(entries.values())):
-                if root == "state" and prop is not None and prop not in state:
-                    errors.append(f"{prefix}, reaction to {trigger}: state.{prop} is not declared (0006 E7)")
-                elif root == "event":
-                    if reaction.event is None:
-                        errors.append(f"{prefix}, reaction to {trigger}: event is not bound in a timer reaction (0006 E7)")
-                    elif prop is not None and fields is not None and prop not in fields:
-                        errors.append(f"{prefix}, reaction to {trigger}: event.{prop} is not a field of the event (0006 E7)")
-                elif root not in ("state", "event"):
-                    errors.append(f"{prefix}, reaction to {trigger}: {root} does not bind (0006 E7)")
-        for end in pm.ends_when:
-            try:
-                node = parse(end.rule)
-            except FeelError as error:
-                errors.append(f"{prefix}, endsWhen {end.name}: {error} (0006 E8)")
-                continue
-            for root, prop in _free(node):
-                if root != "state" or (prop is not None and prop not in state):
-                    errors.append(f"{prefix}, endsWhen {end.name}: only state binds here (0006 E8)")
-            errors += [f"{prefix}, endsWhen {end.name}: {e} (0006 E8)" for e in type_errors(node, state_types)]
-    return errors
+def _name(name: str) -> str:
+    return name
 
 
 def _fn(node: dict, params: str) -> str:
-    expr = compile_to_python(node, lambda name: name)[0]
-    return f"lambda {params}, now=None, today=None: {expr}"
+    return f"lambda {params}: {compile_to_python(node, _name)}"
 
 
-def _reaction(model: Model, reaction: Reaction) -> list[str]:
-    entries = _rule(reaction)
+def _test(node: dict, params: str) -> str:
+    return f"lambda {params}: {compile_predicate(node, _name)}"
+
+
+def _payload(node: dict, command: Command) -> str:
+    if node["t"] == "cond":
+        return f"({_payload(node['a'], command)} if {compile_predicate(node['c'], _name)} else {_payload(node['b'], command)})"
+    return "None" if node["t"] == "null" else compile_mapping(node["entries"], {f.name: f for f in command.data}, _name)
+
+
+def _reaction(plan: ReactionPlan) -> list[str]:
     lines = ["Reaction("]
-    if "condition" in entries:
-        lines.append(f'    condition={_fn(entries["condition"], "state, event")},')
-    sets = entries.get("set", {"entries": []})["entries"]
-    lines.append('    set={' + ", ".join(f"{k!r}: {_fn(v, 'state, event')}" for k, v in sets) + "},")
-    lines.append(f"    arm={tuple(reaction.set_timers)!r},")
-    lines.append(f"    cancel={tuple(reaction.cancel_timers)!r},")
-    lines.append(f"    emits={tuple(e.command for e in reaction.emits)!r},")
-    types = {e.command: f"{c.domain}.{c.aggregate}.{c.name}" for e in reaction.emits if (c := _command(model, e))}
-    lines.append(f"    types={types!r},")
-    emits = entries.get("emit", {"entries": []})["entries"]
-    lines.append('    emit={' + ", ".join(f"{k!r}: {_fn(v, 'state, event')}" for k, v in emits) + "},")
-    lines.append(")")
-    return lines
+    if plan.condition is not None:
+        lines.append(f'    condition={_test(plan.condition, "state, event")},')
+    if plan.set:
+        lines.append("    set={" + ", ".join(f"{k!r}: {_fn(v, 'state, event')}" for k, v in plan.set.items()) + "},")
+    if plan.reaction.set_timers:
+        lines.append(f"    arm={tuple(plan.reaction.set_timers)!r},")
+    if plan.reaction.cancel_timers:
+        lines.append(f"    cancel={tuple(plan.reaction.cancel_timers)!r},")
+    if plan.emits:
+        lines.append("    emits=(")
+        for aggregate, command, value in plan.emits:
+            type_ = f"{command.domain}.{command.aggregate}.{command.name}"
+            identity = None if aggregate.free or not command.data.has(aggregate.identity_field) else aggregate.identity_field
+            lines.append(f"        Emit({command.name!r}, {type_!r}, {identity!r}, lambda state, event: {_payload(value, command)}),")
+        lines.append("    ),")
+    return [*lines, ")"]
 
 
 def _indent(lines: list[str], depth: int) -> list[str]:
@@ -201,60 +301,40 @@ def _indent(lines: list[str], depth: int) -> list[str]:
 def definitions_source(model: Model) -> str:
     lines = [
         '"""Process managers (proposal 0006): the compiled reactions, timers and end conditions',
-        'that `shared/pm_engine.py` runs. Generated from the model; do not edit."""',
+        'that `shared/process_engine.py` runs. Generated from the model; do not edit."""',
         "",
         "from __future__ import annotations",
         "",
-        "from shared.pm_engine import Definition, Reaction",
+        "from shared import feel",
+        "from shared.process_manager import Definition, Emit, Reaction",
         "",
         "DEFINITIONS = [",
     ]
-    for pm in active(model):
+    for plan_ in plans(model):
+        pm = plan_.pm
         defaults = {f.name: f.default if f.has_default else None for f in pm.state}
-        feed = sorted({*(s.event for s in pm.starts_when), *(r.event.event for r in pm.reactions if r.event)})
-        timers = {
-            t.name: ({"at": t.at} if t.at else {"value": t.after_value, "unit": t.after_unit}) for t in pm.timers
-        }
+        timers = {t.name: ({"at": t.at} if t.at else {"value": t.after_value, "unit": t.after_unit}) for t in pm.timers}
         lines += [
             "    Definition(",
             f"        name={pm.name!r},",
             f"        correlation={pm.correlation_field!r},",
             f"        defaults={_literal(defaults)},",
-            f"        starts={sorted({s.event for s in pm.starts_when})!r},",
-            f"        feed={feed!r},",
+            f"        starts={sorted({e.type for e in plan_.starts})!r},",
+            f"        feed={sorted({e.type for e in plan_.feed})!r},",
             f"        timers={timers!r},",
-            "        on_event={",
         ]
-        for reaction in pm.reactions:
-            if reaction.event is None:
-                continue
-            body = _reaction(model, reaction)
-            lines.append(f"            {reaction.event.event!r}: " + body[0])
-            lines += _indent(body[1:-1], 12) + ["            " + body[-1] + ","]
-        lines.append("        },")
-        lines.append("        on_timer={")
-        for reaction in pm.reactions:
-            if reaction.timer is None:
-                continue
-            body = _reaction(model, reaction)
-            lines.append(f"            {reaction.timer!r}: " + body[0])
-            lines += _indent(body[1:-1], 12) + ["            " + body[-1] + ","]
-        lines.append("        },")
-        lines.append("        ends=[")
-        for end in pm.ends_when:
-            lines.append(f"            {_fn(parse(end.rule), 'state')},")
-        lines.append("        ],")
-        lines.append("    ),")
-    lines.append("]")
-    return "\n".join(lines) + "\n"
+        for key, reactions in (("on_event", [r for r in plan_.reactions if r.event is not None]),
+                               ("on_timer", [r for r in plan_.reactions if r.event is None])):
+            lines.append(f"        {key}={{")
+            for reaction in reactions:
+                trigger = reaction.reaction.timer if reaction.event is None else reaction.event.type
+                body = _reaction(reaction)
+                lines += [f"            {trigger!r}: " + body[0], *_indent(body[1:-1], 12), "            " + body[-1] + ","]
+            lines.append("        },")
+        lines += ["        ends=[", *(f"            {_test(end, 'state')}," for end in plan_.ends), "        ],", "    ),"]
+    return "\n".join([*lines, "]"]) + "\n"
 
 
 def emitted_commands(model: Model) -> list[Command]:
-    seen: dict[str, Command] = {}
-    for pm in active(model):
-        for reaction in pm.reactions:
-            for ref in reaction.emits:
-                command = _command(model, ref)
-                if command is not None:
-                    seen.setdefault(command.name, command)
+    seen = {(command.bounded_context, command.name): command for p in plans(model) for r in p.reactions for _, command, _ in reversed(r.emits)}
     return list(seen.values())
