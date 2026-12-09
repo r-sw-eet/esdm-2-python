@@ -11,22 +11,30 @@ from __future__ import annotations
 
 import json
 
-from ...feel import compile_to_python
-from ...inputs import INPUTS, read_expr
-from ...mapping import parse as parse_mapping
-from ...model import Aggregate, BoundedContext, Command, Event, Feature, Model, Policy, ReadModel
-from ...names import camel, singular, snake, studly, upper_const
+from ...feel import RUNTIME_SOURCE as FEEL_SOURCE
+from ...feel import compile_mapping, compile_predicate, compile_to_python
+from ...inputs import RUNTIME_SOURCE as INPUTS_SOURCE
+from ...queries import MONGO_SOURCE, ROWS_SOURCE
+from ...inputs import object_schema
+from ...lifecycle import Lifecycle
+from ...model import Aggregate, BoundedContext, Command, Event, Feature, Field, Model, ReadModel, known
+from ...value_rules import RUNTIME_SOURCE as VALUES_SOURCE
+from ...value_rules import value_rules
+from ...names import camel, snake, studly, upper_const
 from ...project import GeneratedProject
 from ... import boundaries as b0007
+from ...catalog import catalog_json
 from ... import external as x0010
+from ... import policies as r0005
 from ... import process_managers as p0006
 from ... import queries as q0008
 from ... import servers
 from ... import subscriptions as s0000
+from ... import rules
 from ... import wave_tests
 from . import modules, roles, stores
 from . import templates as t
-from .types import coerce_payload, dataclass_default, default_literal, is_mutable_default, py_type
+from .types import default_literal, is_open, py_type
 
 
 SERVER_README = [
@@ -58,7 +66,6 @@ def _py_literal(value: object) -> str:
 class DjangoAppAdapter:
     """The app every target emits; a subclass names its event store (`stores.STORES`)."""
 
-    guard_receiver = "state"
     store: dict = {}
 
     def name(self) -> str:
@@ -83,116 +90,39 @@ class DjangoAppAdapter:
             f'    name = "{context.name}"',
         ])
 
-    def _carries_identity(self, agg: Aggregate) -> bool:
-        # A create whose command declares the identity field is caller-supplied (a
-        # policy passes through its source aggregate's id, or app code composes one).
-        create = agg.create_command()
-        return create is not None and create.data.has(agg.identity_field)
+    def _judged(self, agg: Aggregate, cmd: Command) -> bool:
+        """Whether a FEEL boundary judges the writes of the command (0007)."""
+        return any(b0007.judges(found, agg, cmd) for found in self._boundaries)
 
-    def _catalog(self, model: Model) -> str:
-        contexts = []
-        for context in model.bounded_contexts:
-            commands = []
-            for aggregate in context.aggregates:
-                sm = aggregate.state_machine
-                for cmd in aggregate.commands:
-                    guard = None
-                    if cmd.lifecycle.value != "create" and sm is not None:
-                        admit = sm.admit_for(cmd.name)
-                        if admit is not None:
-                            guard = {"from": list(admit.from_states), "when": admit.when}
-                    commands.append({
-                        "name": cmd.name,
-                        "lifecycle": cmd.lifecycle.value,
-                        "path": self._path(context.name, cmd.name),
-                        "fields": [{"name": f.name, "type": f.json_type, "feel": None} for f in cmd.data],
-                        "guard": guard,
-                    })
-            queries = []
-            for query in context.queries:
-                rm = context.read_model(query.read_model)
-                entry = {
-                    "name": query.name,
-                    "path": self._path(context.name, query.name),
-                    "kind": "get" if query.is_get() else "list",
-                    "params": q0008.catalog_params(query, rm),
-                    "readModel": query.read_model,
-                    "envelope": True,
-                }
-                search = q0008.catalog_search(query, rm)
-                if search is not None:
-                    entry["search"] = search
-                queries.append(entry)
-            read_models = []
-            for rm in context.read_models:
-                list_query = next(
-                    (q for q in context.queries if q.read_model == rm.name and not q.is_get()), None
-                )
-                read_models.append({
-                    "name": rm.name,
-                    "columns": [{"name": c.name, "type": c.json_type, "identity": c.is_identity} for c in rm.columns],
-                    "listPath": self._path(context.name, list_query.name) if list_query else None,
-                    "stateMachine": None,
-                })
-            contexts.append({
-                "name": context.name,
-                "commands": commands,
-                "queries": queries,
-                "readModels": read_models,
-            })
-        # Keep the console's model inventory complete.  Policies are not owned by a
-        # bounded context, so advertise them beside contexts, like the module map does.
-        catalog = {
-            "domain": model.domain,
-            "contexts": contexts,
-            "policies": [policy.name for policy in model.policies],
-        }
-        if model.external_systems:
-            catalog["externalSystems"] = x0010.catalog(model)
-        return json.dumps(catalog, indent=4) + "\n"
+    def _run_name(self, cmd: Command) -> str:
+        """The method of a command; two contexts may name theirs alike."""
+        alike = [c for a in self._model.aggregates() for c in a.commands if c.name == cmd.name]
+        return "run_" + snake(cmd.name if len(alike) == 1 else f"{cmd.bounded_context}-{cmd.aggregate}-{cmd.name}")
 
-    def _checks_boundary(self, model: Model | None, agg: Aggregate, cmd: Command) -> bool:
-        if model is None:
-            return False
-        consulted = b0007.consulted_events(model)
-        return any((agg.bounded_context, agg.name, e) in consulted for e in cmd.publishes)
-
-    def _command_view(self, cmd: Command, is_create: bool) -> list[str]:
+    def _command_view(self, agg: Aggregate, cmd: Command) -> list[str]:
         fn = snake(cmd.name)
-        call_args = ", ".join(read_expr(f, default_literal(f)) for f in cmd.data)
-        lines = [
+        return [
             "@csrf_exempt",
             '@require_http_methods(["POST"])',
             f"def {fn}(request):",
-            "    app = get_app()",
-            f'    result = _run(app, lambda: _command(request, "{cmd.domain}.{cmd.aggregate}.{cmd.name}", '
-            f'lambda data: app.run_{fn}({call_args})), "{cmd.name}")',
+            f'    return JsonResponse({{"{self._payload_key(agg.identity_field)}": '
+            f"get_app().{self._run_name(cmd)}(inputs.parse_body(inputs.raw_body(request.environ)), door=True)}})",
         ]
-        if is_create:
-            lines += [
-                "    if isinstance(result, HttpResponse):",
-                "        return result",
-                '    return JsonResponse({"id": result})',
-            ]
-        else:
-            lines.append('    return result if isinstance(result, HttpResponse) else '
-                         'JsonResponse({"id": str(_payload(request).get("id", ""))})')
-        return lines
 
     def _config_urls(self, model: Model) -> str:
-        shared = "from shared import health, hooks" if model.inbound else "from shared import health"
-        lines = ["from django.urls import include, path", "", shared, "", "urlpatterns = ["]
+        shared = "from shared import health, hooks" if x0010.plan(model)[0].routes else "from shared import health"
+        lines = ["from django.conf import settings", "from django.urls import include, path", "", shared, "", "urlpatterns = ["]
         for context in model.bounded_contexts:
             if context.aggregates or context.queries:
                 lines.append(f'    path("{context.name}/", include("{context.name}.urls")),')
         lines += [
-            '    path("_dev/", include("dev.urls")),',
             '    path("health", health.health),',
+            '    path("health/ready", health.health_ready),',
             '    path("health/subscriptions", health.health_subscriptions),',
         ]
-        if model.inbound:
+        if self._has_inbound(model):
             lines.append("    *[path(route, view) for route, view in hooks.VIEWS.items()],")
-        lines.append("]")
+        lines += ["]", "if settings.DEV_CONSOLE:", '    urlpatterns.append(path("_dev/", include("dev.urls")))']
         return _file(lines)
 
     def _env_names(self, model: Model) -> list[str]:
@@ -202,82 +132,37 @@ class DjangoAppAdapter:
         if not x0010.active(model):
             return
         project.add("shared/external.py", x0010.module_source(model))
-        if model.inbound:
+        if self._has_inbound(model):
             project.add("shared/hooks.py", self._hooks_module(model))
 
-    def _guard_expr(self, agg: Aggregate, cmd: Command) -> tuple[str, str] | None:
-        sm = agg.state_machine
-        if sm is None:
-            return None
-        admit = sm.admit_for(cmd.name)
-        if admit is None or not admit.when:
-            return None
-        return feel_guard(admit.when, self.guard_receiver)
+    def _guard(self, agg: Aggregate, cmd: Command) -> str | None:
+        """The 0002 precondition of a command as FEEL source."""
+        admit = agg.state_machine.admit_for(cmd.name) if agg.state_machine is not None and not cmd.is_create else None
+        return admit.when or None if admit is not None else None
 
     def _handler_imports(self, model: Model) -> list[str]:
         if x0010.active(model):
-            return ["from shared.external import HANDLERS"]
-        return ["HANDLERS: list = []"]
+            return ["from shared import external", "from shared.external import HANDLERS"]
+        return ["external = None", "HANDLERS: list = []"]
 
     def _handler_names(self, model: Model) -> list[str]:
         return x0010.handler_names(model)
 
     def _has_inbound(self, model: Model) -> bool:
-        return bool(model.inbound)
+        return bool(x0010.plan(model)[0].routes)
 
     def _hooks_module(self, model: Model) -> str:
         dispatch = [
-            f'    "{cmd.name}": lambda app, data: app.run_{snake(cmd.name)}({self._command_args(model, cmd)}),'
+            f'    ("{cmd.bounded_context}", "{cmd.name}"): lambda app, data: app.{self._run_name(cmd)}(data, door=True),'
             for cmd in x0010.route_commands(model)
         ]
         return x0010.HOOKS % {"dispatch": "\n".join(dispatch)}
 
-    def _id_param(self, entity: str) -> str:
-        return f"{snake(singular(entity))}_id"
-
-    def _load_id_param(self, agg: Aggregate, cmd: Command) -> str:
-        # The aggregate-id param can collide with a same-named command data field
-        # (e.g. `accountId` on the `account` aggregate -> both snake to `account_id`);
-        # rename the id param so the field keeps its own value and the signature stays valid.
-        id_param = self._id_param(agg.name)
-        taken = {snake(f.name) for f in cmd.data if not f.is_identity}
-        while id_param in taken:
-            id_param = "aggregate_id" if id_param != "aggregate_id" else id_param + "_"
-        return id_param
-
     def _path(self, context: str, name: str) -> str:
         return f"/{context}/{name}"
 
-    def _policy_lane(self, command: Command, target: str | None, source: str) -> list[str]:
-        """The body of a policy's key function: one lane per target subject, and per source
-        when the create mints a subject no other event can act on."""
-        if target is None:
-            return [
-                f'    """{command.name} mints a new subject per event: one lane per source, in feed order."""',
-                f"    return {source}",
-            ]
-        return [
-            f'    """The subject {command.name} acts on: one lane per target, in feed order."""',
-            f"    return {target}",
-        ]
-
-    def _resolvable_policies(self, model: Model) -> list[Policy]:
-        resolved = []
-        for policy in model.policies:
-            handle = model.aggregate(policy.handle_context, policy.handle_aggregate)
-            emit = model.aggregate(policy.emit_context, policy.emit_aggregate)
-            if handle is None or emit is None or handle.event(policy.handle_event) is None:
-                continue
-            if not any(c.name == policy.emit_command for c in emit.commands):
-                continue
-            resolved.append(policy)
-        return resolved
-
     def _rm_table(self, rm: ReadModel) -> str:
         return "rm_" + snake(rm.name)
-
-    def _search_const(self, rm: ReadModel) -> str:
-        return f"{upper_const(rm.name)}_SEARCH"
 
     def _searched(self, context: BoundedContext, rm: ReadModel) -> dict | None:
         return q0008.searched(context.queries, rm)
@@ -300,22 +185,20 @@ class DjangoAppAdapter:
     def _uses_query_runtime(self, model: Model) -> bool:
         return any(c.queries for c in model.bounded_contexts)
 
-    def _worker_ids(self, model: Model) -> str:
-        """The family subscription id of each process-manager and handler feed."""
-        pairs = self._worker_pairs(model)
-        if not pairs:
-            return "{}"
-        return "{\n" + "".join(f'    "{k}": "{v}",\n' for k, v in pairs) + "}"
-
     def _worker_names(self, model: Model) -> list[str]:
         return [f"pm:{pm.name}" for pm in p0006.active(model)] + [f"handler:{h}" for h in self._handler_names(model)]
 
-    def _worker_pairs(self, model: Model) -> list[tuple[str, str]]:
-        pairs = [(f"pm:{pm.name}", s0000.process_manager_id(pm.name)) for pm in p0006.active(model)]
-        return pairs + [(f"handler:{h}", s0000.handler_id(h)) for h in self._handler_names(model)]
-
-    def _zero_value(self, field):
-        return {"string": "", "boolean": False, "integer": 0, "number": 0.0}.get(field.json_type)
+    @staticmethod
+    def _inserted(event: Event, target: Field, key: str) -> str:
+        """What an insert writes for a field the event declares: an absent optional one gives its own
+        default, then the default of the target, then nothing. A present null is a value."""
+        source = known(event.data.field(target.name))
+        if source.required:
+            return f'data.get("{key}")'
+        if not source.has_default:
+            source = target
+        absent = default_literal(source) if source.has_default or target.required else "None"
+        return f'data.get("{key}")' if absent == "None" else f'data.get("{key}", {absent})'
 
     # -- name derivations ------------------------------------------------------
 
@@ -324,9 +207,6 @@ class DjangoAppAdapter:
 
     def _state_class(self, agg: Aggregate) -> str:
         return studly(agg.name) + "State"
-
-    def _collection_const(self, rm: ReadModel) -> str:
-        return upper_const(rm.name) + "_COLLECTION"
 
     def _subject_root(self, agg: Aggregate) -> str:
         return f"/{agg.name}"
@@ -360,6 +240,8 @@ class DjangoAppAdapter:
     def generate(self, model: Model, options: dict | None = None) -> GeneratedProject:
         options = options or {}
         self._model = model
+        self._boundaries = b0007.plans(model)
+        self._policies = r0005.plans(model)
         project = GeneratedProject()
         primary = next((c for c in model.bounded_contexts if c.aggregates), None)
 
@@ -380,7 +262,7 @@ class DjangoAppAdapter:
 
         if primary is not None:
             project.add(f"{primary.name}/application.py", self._application(model))
-        if self._resolvable_policies(model):
+        if self._policies:
             project.add("policies.py", self._policies_module(model))
 
         project.add("config/__init__.py", "")
@@ -398,18 +280,22 @@ class DjangoAppAdapter:
             project.add("shared/boundaries.py", b0007.module_source(model))
         project.add("shared/cors.py", t.CORS)
         project.add("shared/otel.py", t.OTEL.replace("__SERVICE__", model.domain))
-        project.add("shared/inputs.py", INPUTS)
+        project.add("shared/inputs.py", INPUTS_SOURCE)
+        project.add("shared/values.py", VALUES_SOURCE)
+        project.add("shared/feel.py", FEEL_SOURCE)
         project.add("shared/events.py", stores.EVENTS.replace("%(source)s", self._source(model, options))
                     .replace("%(shapes)s", self._shapes(model)))
-        project.add("shared/store.py", self.store["store_source"])
+        project.add("shared/store.py", self.store["store_source"] + (self.store["guard_source"] if has_boundaries else ""))
         project.add("shared/write.py", t.WRITE + (t.WRITE_CHECKED if has_boundaries else ""))
         # the read API (1001 M13, M14) is in every app, also one whose model declares no query
-        project.add("shared/mongo.py", t.MONGO + t.MONGO_ROWS)
+        project.add("shared/mongo.py", MONGO_SOURCE)
+        project.add("shared/rows.py", ROWS_SOURCE)
         project.add("shared/runtime.py", self._runtime(model, primary))
         project.add("shared/subscriptions.py", s0000.RUNTIME_SOURCE)
         project.add("shared/keyed.py", s0000.KEYED_SOURCE)
         project.add("shared/reaction.py", s0000.REACTION_SOURCE)
         project.add("shared/cursor.py", self._cursor_module(model))
+        project.add("shared/readiness.py", self._readiness(model))
         project.add("shared/feed.py", roles.FEED)
         project.add("shared/app.py", self._app_module(processes))
         project.add("shared/health.py", roles.HEALTH)
@@ -417,14 +303,12 @@ class DjangoAppAdapter:
         project.add("shared/management/__init__.py", "")
         project.add("shared/management/commands/__init__.py", "")
         project.add("shared/management/commands/worker.py", self._worker_command(model))
-        project.add("shared/management/commands/boot.py", self._boot_command(model))
+        project.add("shared/management/commands/boot.py", roles.BOOT_COMMAND)
         project.add("shared/management/commands/ops.py", roles.OPS_COMMAND)
-        if self.store.get("verify_command"):
-            project.add("shared/management/commands/eventstore_verify.py", self.store["verify_command"])
         if processes:
             project.add("process_managers.py", p0006.definitions_source(model))
-        if has_workers or processes:
-            project.add("shared/pm_engine.py", p0006.ENGINE_SOURCE)
+            project.add("shared/process_manager.py", p0006.CORE_SOURCE)
+            project.add("shared/process_engine.py", p0006.ENGINE_SOURCE)
         self._external_files(model, project)
         if has_workers or processes:
             project.add("shared/workers.py", self._workers_module(model))
@@ -432,7 +316,7 @@ class DjangoAppAdapter:
         project.add("dev/__init__.py", "")
         project.add("dev/views.py", self._dev_views(model))
         project.add("dev/urls.py", t.DEV_URLS)
-        project.add("dev/catalog.json", self._catalog(model))
+        project.add("dev/catalog.json", catalog_json(model))
         project.add("dev/source.bpmn", str(options.get("bpmnSource") or ""))
 
         project.add("tests/__init__.py", "")
@@ -451,6 +335,7 @@ class DjangoAppAdapter:
         project.add("start.sh", roles.START_SH)
         project.add("ops", roles.OPS_SH)
         project.add("compose.yaml", self._compose(model))
+        project.add("compose.override.yaml", self._compose_override())
         project.add("Makefile", roles.MAKEFILE)
         project.add("modules.json", modules.document(self, model))
         project.add("README.md", self._readme(model))
@@ -482,6 +367,9 @@ class DjangoAppAdapter:
     def _aggregate_module(self, agg: Aggregate) -> str:
         return snake(agg.name)
 
+    def _aggregate_module_of(self, event: Event) -> str:
+        return snake(event.aggregate)
+
     def _single_aggregate(self, model: Model, agg: Aggregate) -> bool:
         return True
 
@@ -509,39 +397,39 @@ class DjangoAppAdapter:
         lines = [
             f'"""The `{aggregates[0].name}` aggregate (proposal 1001 M3): pure decide and evolve.',
             "",
-            "Each `decide_<command>` admits against the 0001 state machine, then returns new events;",
+            "Each `decide_<command>` admits against the 0001 state machine, then returns its new events;",
             "`evolve` folds one event into the immutable state and re-runs on every load, so it never",
             'admits. Framework-free, so the write side tests in memory."""',
             "",
             "from __future__ import annotations",
             "",
         ]
-        needs_field = any(
-            is_mutable_default(state_field)
-            for aggregate in aggregates
-            for state_field in aggregate.non_identity_state()
-        )
-        imports = "dataclass, field, replace" if needs_field else "dataclass, replace"
-        lines += [f"from dataclasses import {imports}", ""]
-        err = []
-        if any(a.state_machine is not None for a in aggregates):
-            err.append("IllegalTransition")
-        if any(self._guard_expr(a, c) for a in aggregates for c in a.commands):
-            err.append("GuardViolation")
-        if err:
-            lines.append(f"from shared.errors import {', '.join(err)}")
-        lines.append("from shared.events import DomainEvent")
 
+        body: list[str] = []
         for index, aggregate in enumerate(aggregates):
-            lines += [""] if index == 0 else ["", ""]
-            lines += self._domain_block(aggregate, single)
-        return _file(lines)
+            body += [""] if index == 0 else ["", ""]
+            body += self._domain_block(aggregate, single)
+        replaces = any("return replace(" in line for line in body)
+        lines += ["from dataclasses import dataclass, replace" if replaces else "from dataclasses import dataclass", ""]
+        runtime = [name for name in ("feel", "inputs") if any(f"{name}." in line for line in body)]
+        if runtime:
+            lines.append(f"from shared import {', '.join(runtime)}")
+        errors = [name for name in ("guard_violation", "illegal_transition", "invariant_violation")
+                  if any(f"{name}(" in line for line in body)]
+        if errors:
+            lines.append(f"from shared.errors import {', '.join(errors)}")
+        lines.append("from shared.events import DomainEvent")
+        return _file(lines + body)
 
     def _domain_block(self, agg: Aggregate, single: bool) -> list[str]:
         cls = self._state_class(agg)
         sm = agg.state_machine
         lines = [f'{self._event_const(event)} = "{event.type}"' for event in agg.events]
         lines += ["", f'{self._subject_root_const(agg, single)} = "{self._subject_root(agg)}"']
+        for cmd in agg.commands:
+            schema = object_schema(agg.inputs(cmd), any_value=None if agg.free else agg.identity_field)
+            lines.append(f"{self._input_const(cmd)} = {schema!r}")
+            lines.append(f"{self._door_const(cmd)} = {self._door(agg, cmd)!r}")
 
         lines += ["", "", "@dataclass(frozen=True)", f"class {cls}:"]
         if sm is not None:
@@ -550,22 +438,26 @@ class DjangoAppAdapter:
             lines.append("")
         lines.append(f"    {snake(agg.identity_field)}: str")
         for state_field in agg.non_identity_state():
-            lines.append(f"    {snake(state_field.name)}: {py_type(state_field)} = {dataclass_default(state_field)}")
+            lines.append(f"    {snake(state_field.name)}: {py_type(state_field)} | None = None")
         if sm is not None:
             lines.append(f"    {self._status_attr(agg)}: str | None = None")
 
         apply_fn = self._apply_fn(agg, single)
         lines += ["", "", f"def {apply_fn}(state: {cls}, event: DomainEvent) -> {cls}:"]
-        lines.append("    data = event.data")
-        for event in agg.events:
-            lines += self._fold_branch(agg, event)
+        branches = [line for event in agg.events for line in self._fold_branch(agg, event)]
+        lines += (["    data = event.data"] if any("data." in line for line in branches) else []) + branches
         lines.append("    return state")
         id_attr = snake(agg.identity_field)
+        defaults = [f"{snake(f.name)}={default_literal(f)}" for f in agg.non_identity_state() if f.has_default]
         lines += [
+            "", "",
+            f"def initial({id_attr}: str) -> {cls}:",
+            '    """Before the first event: the defaults of the schema; every other field is null until an event sets it."""',
+            f"    return {cls}({', '.join([f'{id_attr}={id_attr}', *defaults])})",
             "", "",
             f"def {self._fold_fn(agg, single)}({id_attr}: str, events: list[DomainEvent]) -> {cls}:",
             '    """The state the events build (status undefined while there are none)."""',
-            f"    state = {cls}({id_attr}={id_attr})",
+            f"    state = initial({id_attr})",
             "    for event in events:",
             f"        state = {apply_fn}(state, event)",
             "    return state",
@@ -574,12 +466,26 @@ class DjangoAppAdapter:
             f'    return f"{{{self._subject_root_const(agg, single)}}}/{{{id_attr}}}"',
         ]
 
-        create = agg.create_command()
+        invariants = rules.invariants(agg).rules
+        if invariants:
+            lines += ["", "", "INVARIANTS = ["]
+            lines += [f"    ({rule.name!r}, lambda state: {compile_predicate(rule.node, self._state_name(agg))})," for rule in invariants]
+            lines += [
+                "]",
+                "", "",
+                f"def keep_invariants(command: str, state: {cls}, events: list[DomainEvent], allowed: tuple = ()) -> list[DomainEvent]:",
+                '    """0002: refuses the events when the state they lead to breaks an invariant; an allowed one does',
+                '    not stop the command while it is broken already."""',
+                "    after = state",
+                "    for event in events:",
+                f"        after = {apply_fn}(after, event)",
+                "    for name, holds in INVARIANTS:",
+                "        if not holds(after) and (name not in allowed or holds(state)):",
+                "            raise invariant_violation(command, name)",
+                "    return events",
+            ]
         for cmd in agg.commands:
-            event = agg.event(cmd.primary_event() or "")
-            if event is None:
-                continue
-            lines += ["", ""] + self._decider(agg, cmd, event, cmd is create, single)
+            lines += ["", ""] + self._decider(agg, cmd, single)
         if sm is not None:
             lines += ["", ""] + self._admit_fn(agg, single)
         else:
@@ -599,17 +505,18 @@ class DjangoAppAdapter:
         assigns: list[str] = []
         if event.lifecycle.value == "create":
             for field in agg.non_identity_state():
-                if event.data.has(field.name):
-                    key = self._payload_key(field.name)
-                    assigns.append(f'{snake(field.name)}=data.get("{key}", {default_literal(field)}),')
-                else:
-                    assigns.append(f"{snake(field.name)}={default_literal(field)},")
+                stated = event.data.field(field.name)
+                if stated is None:
+                    continue
+                key = self._payload_key(field.name)
+                absent = default_literal(stated) if stated.has_default else f"state.{snake(field.name)}"
+                assigns.append(f'{snake(field.name)}=data.get("{key}"{"" if stated.required else f", {absent}"}),')
         elif event.lifecycle.value != "delete":
             for field in event.data:
                 if field.is_identity or not agg.state.has(field.name):
                     continue
-                key = self._payload_key(field.name)
-                assigns.append(f'{snake(field.name)}=data.get("{key}", {default_literal(field)}),')
+                kept = "" if field.required else f", state.{snake(field.name)}"
+                assigns.append(f'{snake(field.name)}=data.get("{self._payload_key(field.name)}"{kept}),')
         if sm is not None:
             target = sm.transition_target(event.name)
             if target is None and event.lifecycle.value == "create":
@@ -630,42 +537,79 @@ class DjangoAppAdapter:
         lines.append("        )")
         return lines
 
-    def _decider(self, agg: Aggregate, cmd: Command, event: Event, is_create: bool, single: bool) -> list[str]:
-        cls = self._state_class(agg)
-        params = "".join(f", {snake(f.name)}: {py_type(f)}" for f in cmd.data if not f.is_identity)
-        lines = [f"def decide_{snake(cmd.name)}(state: {cls}{params}) -> list[DomainEvent]:"]
-        sm = agg.state_machine
-        if not is_create and sm is not None and sm.admit_for(cmd.name) is not None:
-            lines.append(f'    {self._admit_name(agg, single)}("{cmd.name}", state)')
-        guard = self._guard_expr(agg, cmd)
-        if not is_create and guard is not None:
-            expr, requirement, prelude = guard
-            lines += [f"    {line}" for line in prelude]
-            lines.append(f"    if {expr}:")
-            lines.append(f'        raise GuardViolation("{cmd.name}", {json.dumps(requirement)})')
+    def _input_const(self, cmd: Command) -> str:
+        return f"INPUT_{upper_const(cmd.name)}"
 
-        carried = {f.name for f in cmd.data if not f.is_identity}
-        entries, from_state = [], []
-        for field in event.data:
-            key = self._payload_key(field.name)
-            if field.is_identity:
-                entries.append(f'"{key}": state.{snake(agg.identity_field)},')
-            elif field.name in carried:
-                entries.append(f'"{key}": {snake(field.name)},')
-            elif not is_create and agg.state.has(field.name):
-                entries.append(f'"{key}": state.{snake(field.name)},')
-                from_state.append(field.name)
-            else:
-                entries.append(f'"{key}": {default_literal(field)},')
-        if from_state:
-            lines.append(f"    # carry current {', '.join(from_state)} into the event")
-        lines.append("    return [")
-        lines.append(f"        DomainEvent({self._event_const(event)}, {{")
-        for entry in entries:
-            lines.append(f"            {entry}")
-        lines.append("        }),")
-        lines.append("    ]")
+    def _door_const(self, cmd: Command) -> str:
+        return f"DOOR_{upper_const(cmd.name)}"
+
+    def _names_id(self, agg: Aggregate, cmd: Command) -> bool:
+        """Whether the command may name the identity it creates."""
+        return not agg.free and cmd.data.has(agg.identity_field)
+
+    def _door(self, agg: Aggregate, cmd: Command) -> tuple[dict, tuple]:
+        """What a command from outside must hold beyond its types: the value rules, and the fields of any content."""
+        free = tuple(f.name for f in cmd.data if is_open(f) and not (self._names_id(agg, cmd) and f.name == agg.identity_field))
+        return value_rules(agg, cmd), free
+
+    def _key_values(self, cmd: Command, minted: str) -> dict[str, str]:
+        """0007 section 8: what the keys of its boundary are for a bound command."""
+        boundary = next((b for b in self._model.boundaries
+                         if b.name == cmd.boundary and b.bounded_context == cmd.bounded_context), None)
+        return {key.name: f"data[{key.field or key.name!r}]" if key.source == "command-payload"
+                else repr(key.value) if key.source == "static" else minted
+                for key in (boundary.keys if boundary is not None else ())}
+
+    def _event_entry(self, agg: Aggregate, cmd: Command, field: Field) -> str | None:
+        """A field of a new event: from the command, for a mutate from the state, else its default; None when nothing gives it."""
+        key, sent = self._payload_key(field.name), cmd.data.field(field.name)
+        if field.is_identity and not agg.free:
+            return f'"{key}": state.{snake(agg.identity_field)},'
+        if sent is not None:
+            if sent.required or sent.has_default:
+                return f'"{key}": data["{sent.name}"],'
+            if field.has_default:
+                return f'"{key}": data.get("{sent.name}", {default_literal(field)}),'
+            return f'**inputs.stated("{key}", data, "{sent.name}"),'
+        keys = self._key_values(cmd, f"state.{snake(agg.identity_field)}") if agg.free else {}
+        if field.name in keys:
+            return f'"{key}": {keys[field.name]},'
+        if not cmd.is_create and agg.state.has(field.name):
+            held = f"state.{snake(field.name)}"
+            if field.required or field.has_default:
+                # a stream of an older model may lack what the state needs today
+                return f'"{key}": {held} if {held} is not None else {default_literal(field)},'
+            return f'**inputs.given("{key}", {held}),'
+        return f'"{key}": {default_literal(field)},' if field.has_default else None
+
+    def _decider(self, agg: Aggregate, cmd: Command, single: bool) -> list[str]:
+        cls = self._state_class(agg)
+        lines = [f"def decide_{snake(cmd.name)}(state: {cls}, data: dict) -> list[DomainEvent]:"]
+        if not cmd.is_create and agg.state_machine is not None:
+            lines.append(f'    {self._admit_name(agg, single)}("{cmd.name}", state)')
+        guard = self._guard(agg, cmd)
+        if guard is not None:
+            holds = compile_predicate(rules.guard(agg, guard), self._state_name(agg))
+            lines.append(f"    if not {holds}:")
+            lines.append(f'        raise guard_violation("{cmd.name}", {guard!r})')
+        events = [event for event in map(agg.event, cmd.publishes) if event is not None]
+        # with its last event the aggregate and its rules end
+        guarded = bool(rules.invariants(agg).rules) and not rules.deletes(agg, cmd)
+        lines.append(f'    return keep_invariants("{cmd.name}", state, [' if guarded else "    return [")
+        for event in events:
+            lines.append(f"        DomainEvent({self._event_const(event)}, {{")
+            lines += [f"            {entry}" for field in event.data if (entry := self._event_entry(agg, cmd, field))]
+            lines.append("        }),")
+        allowed = tuple(rules.allowed_invariants(agg, cmd))
+        lines.append("    ]" + (f", {allowed!r})" if guarded and allowed else ")" if guarded else ""))
         return lines
+
+    def _state_name(self, agg: Aggregate):
+        return lambda name: f"state.{self._state_attr(agg, name)}"
+
+    def _state_attr(self, agg: Aggregate, name: str) -> str:
+        """A name of a guard: a state field, else `status`, the state of the state machine."""
+        return snake(name) if agg.state.has(name) or name != "status" else self._status_attr(agg)
 
     def _admit_fn(self, agg: Aggregate, single: bool) -> list[str]:
         # Per-command from-states: the union of all admitting states would wrongly
@@ -674,10 +618,12 @@ class DjangoAppAdapter:
         admits_const = self._admits_const(agg, single)
         admit_name = self._admit_name(agg, single)
         entries = []
-        for admit in agg.state_machine.admits:
-            rendered = ", ".join(f"{cls}.{upper_const(s)}" for s in admit.from_states)
-            trailing = "," if len(admit.from_states) == 1 else ""
-            entries.append(f'    "{admit.command}": ({rendered}{trailing}),')
+        for cmd in agg.commands:
+            if cmd.is_create:
+                continue
+            states = known(agg.state_machine).admitted_in(cmd.name)
+            rendered = "".join(f"{cls}.{upper_const(s)}, " for s in states).strip()
+            entries.append(f'    "{cmd.name}": ({rendered}),')
         return [
             f"{admits_const} = {{",
             *entries,
@@ -686,7 +632,7 @@ class DjangoAppAdapter:
             "",
             f"def {admit_name}(command: str, state: {cls}) -> None:",
             f"    if state.{self._status_attr(agg)} not in {admits_const}[command]:",
-            f"        raise IllegalTransition(command, state.{self._status_attr(agg)})",
+            f"        raise illegal_transition(command, state.{self._status_attr(agg)})",
         ]
 
     # -- write side: application service -------------------------------------------
@@ -695,7 +641,6 @@ class DjangoAppAdapter:
         app_class = self._app_class(model)
         aggregates = model.aggregates()
         refs = self._domain_refs(model)
-        checked = bool(b0007.consulted_events(model))
         lines = [
             f'"""Application service for the `{model.domain}` domain (proposal 1001 M3 `run_<command>`).',
             "",
@@ -707,7 +652,7 @@ class DjangoAppAdapter:
             "",
             "import functools",
             "",
-            "from shared import otel, write",
+            "from shared import inputs, otel, write",
         ]
         for context in model.bounded_contexts:
             if context.aggregates:
@@ -717,11 +662,8 @@ class DjangoAppAdapter:
         for aggregate in aggregates:
             ref = refs[aggregate.bounded_context]
             single = self._single_aggregate(model, aggregate)
-            create = aggregate.create_command()
             for cmd in aggregate.commands:
-                if aggregate.event(cmd.primary_event() or "") is None:
-                    continue
-                blocks.append(self._service(aggregate, cmd, ref, single, cmd is create, checked))
+                blocks.append(self._service(aggregate, cmd, ref, single))
         body: list[str] = []
         for index, block in enumerate(blocks):
             if index > 0:
@@ -731,99 +673,105 @@ class DjangoAppAdapter:
             lines = [line for line in lines if line != "import functools"]
         return _file(lines + (body or ["    pass"]))
 
-    def _service(self, agg: Aggregate, cmd: Command, ref: str, single: bool, is_create: bool, checked: bool) -> list[str]:
-        cls = self._state_class(agg)
+    def _service(self, agg: Aggregate, cmd: Command, ref: str, single: bool) -> list[str]:
         ref = f"{ref}.{self._aggregate_module(agg)}"
-        id_attr = snake(agg.identity_field)
-        fold = f"functools.partial({ref}.{self._fold_fn(agg, single)}, {{id}})"
-        subject = f"{ref}.{self._subject_fn(agg, single)}({{id}})"
-        args = "".join(f", {snake(f.name)}" for f in cmd.data if not f.is_identity)
-        decide = f"lambda _state: {ref}.decide_{snake(cmd.name)}(_state{args})"
-        guarded = checked and self._checks_boundary(getattr(self, "_model", None), agg, cmd)
-        routed = f'    @otel.routed("commandRouter", "{cmd.domain}.{cmd.aggregate}.{cmd.name}")'
-        if is_create:
-            params = "".join(
-                f", {id_attr}: str" if f.is_identity else f", {snake(f.name)}: {py_type(f)}" for f in cmd.data
-            )
-            # a caller-supplied identity is used as is; only an empty one is minted
-            id_expr = f"{id_attr} or write.minted_id()" if self._carries_identity(agg) else "write.minted_id()"
-            lines = [routed, f"    def run_{snake(cmd.name)}(self{params}) -> str:", f"        _identity = {id_expr}"]
-            if guarded:
-                return lines + [
-                    f'        return write.mutate_checked("{cmd.name}", {subject.format(id="_identity")}, '
-                    f'{fold.format(id="_identity")}, {decide}, creates=True, result=_identity)',
-                ]
-            return lines + [
-                f'        return write.create("{cmd.name}", {subject.format(id="_identity")}, '
-                f"{ref}.decide_{snake(cmd.name)}({ref}.{cls}({id_attr}=_identity){args}), _identity)",
-            ]
-        id_param = self._load_id_param(agg, cmd)
-        params = f", {id_param}: str" + "".join(
-            f", {snake(f.name)}: {py_type(f)}" for f in cmd.data if not f.is_identity
-        )
-        helper = "mutate_checked" if guarded else "mutate"
-        return [
-            routed,
-            f"    def run_{snake(cmd.name)}(self{params}) -> None:",
-            f'        write.{helper}("{cmd.name}", {subject.format(id=id_param)}, {fold.format(id=id_param)}, {decide})',
+        checked = self._judged(agg, cmd)
+        subject = f"{ref}.{self._subject_fn(agg, single)}(identity)"
+        fold = f"functools.partial({ref}.{self._fold_fn(agg, single)}, identity)"
+        decide = f"{ref}.decide_{snake(cmd.name)}"
+        lines = [
+            f'    @otel.routed("commandRouter", "{cmd.domain}.{cmd.aggregate}.{cmd.name}")',
+            f"    def {self._run_name(cmd)}(self, data: dict, door: bool = False) -> str:",
+            f"        data = inputs.checked({ref}.{self._input_const(cmd)}, data)",
         ]
+        if any(self._door(agg, cmd)):
+            lines += ["        if door:", f"            data = write.at_door(*{ref}.{self._door_const(cmd)}, data)"]
+        if not cmd.is_create:
+            lines.append(f'        identity = write.subject_id("{cmd.name}", data["{agg.identity_field}"])')
+        elif self._names_id(agg, cmd):
+            lines.append(f'        identity = write.new_identity(data, "{agg.identity_field}", door)')
+        else:
+            lines.append("        identity = write.minted_id()")
+        if cmd.is_create and not checked:
+            return [*lines, f'        return write.create("{cmd.name}", {subject}, '
+                            f"lambda: {decide}({ref}.initial(identity), data), identity)"]
+        arguments = [f'"{cmd.name}"', subject, fold, f"lambda state: {decide}(state, data)", "identity"]
+        if not checked:
+            return [*lines, f"        return write.mutate({', '.join(arguments)})"]
+        if cmd.is_create:
+            arguments.append("creates=True")
+        if any(found.boundary.name == cmd.boundary and found.boundary.bounded_context == cmd.bounded_context
+               for found in self._boundaries):
+            keys = ", ".join(f"{name!r}: {value}" for name, value in self._key_values(cmd, "identity").items())
+            arguments.append(f"bound=({cmd.boundary!r}, {{{keys}}})")
+        allowed = {name: tuple(names) for name, names in b0007.allowed(self._boundaries, agg, cmd).items()}
+        if allowed:
+            arguments.append(f"allowed={allowed!r}")
+        return [*lines, f"        return write.mutate_checked({', '.join(arguments)})"]
 
     # -- read side: projections + finders -------------------------------------------
 
     def _projections(self, context: BoundedContext) -> str:
+        folded = sorted({event.bounded_context for rm in context.read_models for _, event in self._projected(context, rm)})
         lines = [
             f'"""Read-side projections for the `{context.name}` context: fold events into MongoDB.',
             "",
             "One collection per read model (`rm_*`, proposal 1001 M12); each row's `_position` is the",
             "position of the last event folded into it, so an event handled again changes nothing.",
             "Each read model is a subscription of the worker with its own cursor (`subscriptions`).",
-            'Rebuild one by dropping its collection and its cursor, then restarting the worker."""',
+            'Rebuild one by dropping its collections and its cursor, then restarting the worker."""',
             "",
             "from __future__ import annotations",
             "",
-            "from shared import keyed",
+            "from shared import inputs, keyed",
             "from shared.events import decoded",
-            "from shared.mongo import " + self._mongo_imports(context),
-            *(["from shared.query import sort_value"] if any(self._esdb_sort_keys(context, rm) for rm in context.read_models) else []),
-            f"from {context.name} import domain",
+            "from shared.rows import ReadModel",
+            *(self._module_import(name, "domain", "domain" if name == context.name else f"{snake(name)}_domain") for name in folded),
             "",
         ]
         for rm in context.read_models:
-            lines.append(f'{self._collection_const(rm)} = "{self._rm_table(rm)}"')
-        for rm in context.read_models:
-            search = self._searched(context, rm)
-            if search is not None:
-                lines.append(f"{self._search_const(rm)} = {q0008._literal(search)}")
-        lines += ["", "", "def prepare() -> None:", '    """The indexes of this context\'s read models, and the derived fields older rows lack."""']
-        for rm in context.read_models:
-            coll = self._collection_const(rm)
-            indexes = [f'("{rm.primary_key()}", {{"unique": True}})']
-            indexes += [f'("{field}", {{}})' for field in q0008.index_fields(context.queries, rm)]
-            order = self._esdb_store_order(context, rm)
-            key_attrs = order.get(rm.primary_key()) or [rm.primary_key()]
-            for attrs in order.values():
-                # the page's sort, then the key's own sort as the page breaks ties: Mongo walks the index
-                index = [*attrs, *(a for a in key_attrs if a not in attrs)]
-                indexes.append("([" + ", ".join(f'("{a}", 1)' for a in index) + "], {})")
-            search = self._searched(context, rm)
-            if search is not None:
-                indexes.append("(WORDS, {})")
-                if search.get("branches"):
-                    indexes.append("(BRANCH, {})")
-            lines.append(f"    ensure_indexes(get_db()[{coll}], [{', '.join(indexes)}])")
-            sorts = self._esdb_sort_keys(context, rm)
-            if sorts:
-                lines.append(f"    sort_missing(get_db()[{coll}], {q0008._literal(sorts)})")
-            if search is not None:
-                lines.append(f'    index_missing(get_db()[{coll}], "{rm.primary_key()}", {self._search_const(rm)})')
-                lines.append(f"    reconcile_words(get_db()[{coll}])")
+            lines += self._read_model(context, rm)
+        lines.append(f"READ_MODELS = [{', '.join(self._model_const(rm) for rm in context.read_models)}]")
         for rm in context.read_models:
             lines += ["", ""] + self._projection_fn(context, rm)
             lines += ["", ""] + self._key_fn(context, rm)
-        if not any("delete(rows" in line for line in lines):
-            lines = [line.replace(" delete,", "") if line.startswith("from shared.mongo import ") else line
-                     for line in lines]
+        if not any("inputs." in line for line in lines):
+            lines = [line.replace(" inputs,", "") if line == "from shared import inputs, keyed" else line for line in lines]
         return _file(lines)
+
+    @staticmethod
+    def _model_const(rm: ReadModel) -> str:
+        return upper_const(rm.name)
+
+    def _read_model(self, context: BoundedContext, rm: ReadModel) -> list[str]:
+        """The stored form of a read model: its collection, indexes, sort copies and search words."""
+        key = rm.primary_key()
+        sorts = q0008.store_sorts(context.queries, rm)
+        copies = {name: f"_sort_{name}" for name, kind in sorts.items() if kind == "text"}
+        search = self._searched(context, rm)
+        indexes = [f'("{key}", {{"unique": True}})']
+        indexes += [f'("{name}", {{}})' for name in q0008.index_fields(context.queries, rm)]
+        for name in sorts:
+            # the page's sort, then the key that breaks its ties: Mongo walks the index
+            order = [*([copies[name]] if name in copies else []), name, *([key] if name != key else [])]
+            if order != [key]:
+                indexes.append("([" + ", ".join(f'("{attr}", 1)' for attr in order) + "], {})")
+        if search is not None:
+            indexes.append('("_words", {})')
+            if search.get("branches"):
+                indexes.append('("_branch", {})')
+        lines = [f"{self._model_const(rm)} = ReadModel(", f'    "{self._rm_table(rm)}",', f'    "{key}",',
+                 f"    indexes=({', '.join(indexes)},),"]
+        if copies:
+            lines.append(f"    copies={q0008._literal(copies)},")
+        if sorts:
+            lines.append(f"    sorts=({', '.join(repr(name).replace(chr(39), chr(34)) for name in sorts)},),")
+        if search is not None:
+            lines.append(f"    search={q0008._literal(search)},")
+        anchor = self._anchor(context, rm)
+        if any(event.lifecycle is Lifecycle.DELETE and event is not anchor for _, event in self._projected(context, rm)):
+            lines.append("    removes=True,")
+        return [*lines, ")"]
 
     def _key_fn(self, context: BoundedContext, rm: ReadModel) -> list[str]:
         """The row an event folds into, so the worker folds rows side by side and one row in order;
@@ -832,15 +780,12 @@ class DjangoAppAdapter:
             f"def key_{snake(rm.name)}(event):",
             '    """The row this event folds into, or keyed.SKIP for an event this read model ignores."""',
         ]
-        for aggregate in context.aggregates:
-            by_key: dict[str, list[str]] = {}
-            for e in aggregate.events:
-                if any(p.event == e.name for p in rm.projections):
-                    by_key.setdefault(self._row_key(rm, aggregate, e, "decoded(event)"), []).append(self._event_const(e))
-            for expr, names in by_key.items():
-                types = ", ".join(f"domain.{n}" for n in names)
-                lines.append(f"    if event.type in ({types},):")
-                lines.append(f"        return {expr}")
+        by_key: dict[str, list[str]] = {}
+        for aggregate, event in self._projected(context, rm):
+            by_key.setdefault(self._row_key(rm, aggregate, event, "decoded(event)"), []).append(f"{self._domain_ref(context, event)}.{self._event_const(event)}")
+        for expr, names in by_key.items():
+            lines.append(f"    if event.type in ({''.join(f'{n}, ' for n in names).strip()}):")
+            lines.append(f"        return {expr}")
         return lines + ["    return keyed.SKIP"]
 
     def _row_key(self, rm: ReadModel, agg: Aggregate, event: Event, data: str) -> str:
@@ -850,102 +795,74 @@ class DjangoAppAdapter:
         field = pk if event.data.has(pk) else agg.identity_field
         return f'{data}.get("{self._payload_key(field)}")'
 
-    def _mongo_imports(self, context: BoundedContext) -> str:
-        indexed = [self._searched(context, rm) for rm in self._indexed_rms(context)]
-        sorted_ = ["sort_missing"] if any(self._esdb_sort_keys(context, rm) for rm in context.read_models) else []
-        if not indexed:
-            return ", ".join(["delete", "ensure_indexes", "get_db", *sorted_, "upsert"])
-        branch = ["BRANCH"] if any(search.get("branches") for search in indexed) else []
-        return ", ".join([*branch, "WORDS", "delete", "ensure_indexes", "get_db", "index_missing", "index_words",
-                          "reconcile_words", *sorted_, "upsert", "words_of", "write_row_words"])
-
-    def _indexed_rms(self, context: BoundedContext) -> list[ReadModel]:
-        return [rm for rm in context.read_models if self._searched(context, rm) is not None]
-
-    def _esdb_sort_keys(self, context: BoundedContext, rm: ReadModel) -> dict[str, str]:
-        """Sorted text field -> the hidden field holding its sort copy, so Mongo pages in the
-        runtime's order (a text sorts by its sort copy, then by its bytes)."""
-        return {name: f"_sort_{name}" for name, kind in q0008.store_sorts(context.queries, rm).items() if kind == "text"}
-
-    def _esdb_store_order(self, context: BoundedContext, rm: ReadModel) -> dict[str, tuple[str, ...]]:
-        keys = self._esdb_sort_keys(context, rm)
-        return {name: (keys[name], name) if name in keys else (name,) for name in q0008.store_sorts(context.queries, rm)}
-
     def _projection_fn(self, context: BoundedContext, rm: ReadModel) -> list[str]:
-        self._indexing = self._searched(context, rm) is not None
-        self._sorting = self._esdb_sort_keys(context, rm)
         lines = [
             f"def project_{snake(rm.name)}(event) -> None:",
             "    data = decoded(event)",
-            "    position = event.position",
-            f"    rows = get_db()[{self._collection_const(rm)}]",
-            "",
         ]
-        first = True
-        for aggregate in context.aggregates:
-            for event in aggregate.events:
-                projection = next((p for p in rm.projections if p.event == event.name), None)
-                if projection is None:
-                    continue
-                keyword = "if" if first else "elif"
-                first = False
-                lines.append(f"    {keyword} event.type == domain.{self._event_const(event)}:")
-                lines += self._projection_op(rm, aggregate, event, projection)
+        events, anchor = self._projected(context, rm), self._anchor(context, rm)
+        for index, (aggregate, event) in enumerate(events):
+            lines.append(f"    {'elif' if index else 'if'} event.type == {self._domain_ref(context, event)}.{self._event_const(event)}:")
+            lines += self._projection_op(rm, aggregate, event, self._inserts(aggregate, event, anchor))
         return lines
 
-    def _projection_op(self, rm: ReadModel, agg: Aggregate, event: Event, projection) -> list[str]:
+    def _anchor(self, context: BoundedContext, rm: ReadModel) -> Event | None:
+        """The event that makes the row: the first create, whatever the prose of its rule says (0001)."""
+        events = [event for _, event in self._projected(context, rm)]
+        return next((event for event in events if event.lifecycle is Lifecycle.CREATE), events[0] if events else None)
+
+    @staticmethod
+    def _inserts(agg: Aggregate, event: Event, anchor: Event | None) -> bool:
+        """The anchor writes a whole row, and so does every free-standing event that creates."""
+        return event is anchor or (agg.free and event.lifecycle is Lifecycle.CREATE)
+
+    def _domain_ref(self, context: BoundedContext, event: Event) -> str:
+        module = "domain" if event.bounded_context == context.name else f"{snake(event.bounded_context)}_domain"
+        return f"{module}.{self._aggregate_module_of(event)}"
+
+    def _projected(self, context: BoundedContext, rm: ReadModel) -> list[tuple[Aggregate, Event]]:
+        """The events a read model folds: those it names, else every event of its context."""
+        if not rm.projections:
+            return [(a, e) for a in context.aggregates for e in a.events]
+        found = []
+        for projection in rm.projections:
+            aggregate = self._model.aggregate(projection.bounded_context, projection.aggregate)
+            event = aggregate.event(projection.event) if aggregate is not None else None
+            if aggregate is not None and event is not None:
+                found.append((aggregate, event))
+        return found
+
+    def _projection_op(self, rm: ReadModel, agg: Aggregate, event: Event, inserts: bool) -> list[str]:
         pk = rm.primary_key()
         id_expr = self._row_key(rm, agg, event, "data")
-        op = (projection.rule or "").strip().split(" ")[0].lower() if projection.rule else event.lifecycle.value
-        op = {
-            "insert": "insert", "update": "update", "delete": "delete",
-            "create": "insert", "mutate": "update",
-        }.get(op, "update")
-        if event.lifecycle.value == "delete" and op != "insert":
-            op = "delete"  # a delete-lifecycle event drops the row whatever the prose says, as the family does
-        carried = {f.name for f in event.data}
-        key = f'{{"{pk}": {id_expr}}}'
-        indexing = getattr(self, "_indexing", False)
-        if op == "delete":
-            if indexing:  # the row's words leave the vocabulary with it
-                return [f"        write_row_words(rows, {key}, lambda: delete(rows, {key}, position))"]
-            return [f"        delete(rows, {key}, position)"]
-        searched_fields = {name for name, _ in q0008.search_fields(rm) or []}
-        reindex = indexing and (op == "insert" or bool(searched_fields & carried))
+        model = self._model_const(rm)
+        if event.lifecycle is Lifecycle.DELETE and not inserts:
+            return [f"        {model}.delete({id_expr}, event.position)"]
         sets: list[str] = []
         for column in rm.columns:
+            payload_key = self._payload_key(column.name)
             if column.name == pk:
                 continue
-            if column.name in carried:
-                payload_key = self._payload_key(column.name)
-                sets.append(f'"{column.name}": data.get("{payload_key}", {default_literal(column)}),')
-            elif op == "insert":
-                sets.append(f'"{column.name}": {default_literal(column)},')
-        for name, sort_key in getattr(self, "_sorting", {}).items():
-            if name == pk:
-                if op == "insert":
-                    sets.append(f'"{sort_key}": sort_value({id_expr}),')
-            elif name in carried:
-                column = rm.columns.field(name)
-                sets.append(f'"{sort_key}": sort_value(data.get("{self._payload_key(name)}", {default_literal(column)})),')
-            elif op == "insert":
-                sets.append(f'"{sort_key}": sort_value({default_literal(rm.columns.field(name))}),')
-        lines = ["        row = {", *(f"            {entry}" for entry in sets), "        }"]
-        if reindex and op == "insert":  # the words come from the row in hand: one write, no read back
-            lines.append(f'        row.update(words_of({self._search_const(rm)}, {{"{pk}": {id_expr}, **row}}))')
-        create = ", create=False" if op != "insert" else ""
-        if reindex and op == "insert":
-            return lines + [f"        write_row_words(rows, {key}, lambda: upsert(rows, {key}, row, position))"]
-        if reindex and op != "insert":
-            return lines + [f"        if upsert(rows, {key}, row, position{create}):",
-                            f'            index_words(rows, "{pk}", {id_expr}, {self._search_const(rm)})']
-        return lines + [f"        upsert(rows, {key}, row, position{create})"]
+            if not event.data.has(column.name):
+                if inserts:
+                    absent = default_literal(column) if column.required or column.has_default else "None"
+                    sets.append(f'"{column.name}": {absent},')
+            elif inserts:
+                sets.append(f'"{column.name}": {self._inserted(event, column, payload_key)},')
+            elif column.name == agg.identity_field:
+                continue
+            elif known(event.data.field(column.name)).required:
+                sets.append(f'"{column.name}": data.get("{payload_key}"),')
+            else:
+                sets.append(f'**inputs.stated("{column.name}", data, "{payload_key}"),')
+        verb = "insert" if inserts else "update"
+        return [f"        {model}.{verb}({id_expr}, {{", *(f"            {entry}" for entry in sets), "        }, event.position)"]
 
     def _finders(self, context: BoundedContext) -> str:
         used = sorted({
-            self._collection_const(context.read_model(q.read_model))
+            self._model_const(rm)
             for q in context.queries
-            if context.read_model(q.read_model)
+            if (rm := context.read_model(q.read_model))
         })
         lines = [
             '"""Query helpers over the read-model collections. Row keys are the app\'s own',
@@ -953,15 +870,10 @@ class DjangoAppAdapter:
             "",
             "from __future__ import annotations",
             "",
-            "from shared.mongo import Rows, get_db" if context.queries else "from shared.mongo import get_db",
+            *(["from shared import feel"] if any(q.constraints for q in context.queries) else []),
             *(["from shared.query import run_store"] if context.queries else []),
             *([f"from {context.name}.projections import {', '.join(used)}"] if used else []),
-            "",
-            "# Mongo bookkeeping (_id), the row's event position, the words and sort copies stay internal.",
-            "_INTERNAL = " + q0008._literal({"_id": 0, "_position": 0, "_words": 0, "_branch": 0, "_spellings": 0, **{
-                key: 0 for rm in context.read_models for key in self._esdb_sort_keys(context, rm).values()}}),
         ]
-        self._finder_context = context
         for query in context.queries:
             rm = context.read_model(query.read_model)
             if rm is None:
@@ -970,9 +882,6 @@ class DjangoAppAdapter:
         return _file(lines)
 
     def _finder_fn(self, query, rm: ReadModel) -> list[str]:
-        coll = self._collection_const(rm)
-        search = q0008.searched([query], rm)
-        branches = ", branches=True" if search and search.get("branches") else ""
         fn = snake(query.name)
         # 0008: the runtime filters, sorts and pages the rows the same way on every store
         const = self._spec_const(query)
@@ -980,15 +889,14 @@ class DjangoAppAdapter:
             "",
             "",
             f"def {fn}(query: dict[str, list[str]]) -> tuple[int, dict]:",
-            f"    rows = Rows(get_db()[{coll}], _INTERNAL{branches}, order={q0008._literal(self._esdb_store_order(self._finder_context, rm))})",
-            f"    return run_store({const}, rows, query)",
+            f"    return run_store({const}, {self._model_const(rm)}.reader(), query)",
         ]
 
     # -- HTTP edge ---------------------------------------------------------------
 
     def _views(self, context: BoundedContext) -> str:
         lines = [
-            '"""HTTP edge for the `' + context.name + "` context — the uniform domain surface (0004 §1).",
+            '"""HTTP edge for the `' + context.name + "` context — the uniform domain surface (1003 §1).",
             "",
             "    POST /" + context.name + "/<command>   JSON body per the command's fields",
             "    GET  /" + context.name + "/<query>     {items, total}, params via query string (0008)",
@@ -999,27 +907,21 @@ class DjangoAppAdapter:
             "",
             "from __future__ import annotations",
             "",
-            "import json",
-            "",
-            "from django.http import HttpResponse, JsonResponse",
+            "from django.http import JsonResponse",
             "from django.views.decorators.csrf import csrf_exempt",
             "from django.views.decorators.http import require_http_methods",
             "",
-            "from shared import inputs, otel",
+            "from shared import inputs, otel" if context.queries else "from shared import inputs",
             *(["from shared.query import QueryRefusal, answered"] if context.queries else []),
-            "from shared.errors import to_http",
             "from shared.runtime import get_app",
             *([f"from {context.name} import finders"] if context.read_models else []),
-            "",
-            t.VIEWS_HELPERS,
             "",
             "",
             "# --- commands -------------------------------------------------------------",
         ]
         for aggregate in context.aggregates:
-            create = aggregate.create_command()
             for cmd in aggregate.commands:
-                lines += ["", ""] + self._command_view(cmd, cmd is create)
+                lines += ["", ""] + self._command_view(aggregate, cmd)
         lines += ["", "", "# --- queries --------------------------------------------------------------"]
         for query in context.queries:
             lines += ["", ""] + self._query_view(query)
@@ -1043,98 +945,109 @@ class DjangoAppAdapter:
     def _policies_module(self, model: Model) -> str:
         refs = self._domain_refs(model)
         lines = [
-            '"""Policies (proposal 1001 M10): stateless reactions. Whenever their event occurs they send',
-            "the follow-up command through the application service. Each is a subscription of the",
+            '"""Policies (proposal 1001 M10): stateless reactions. When one of their events occurs they send',
+            "their commands, in order, through the application service. Each is a subscription of the",
             "worker with its own cursor. A domain refusal is final and logged; a lost race or any other",
-            "failure raises, so the worker retries the event or halts on it. The command runs",
+            "failure raises, so the worker retries the event or halts on it. A command runs",
             "`caused_by` its event: handled again after a crash, a create finds the subject it minted",
             'taken by itself and a mutate finds its event on the subject, so neither repeats."""',
             "",
             "from __future__ import annotations",
             "",
-            "from shared import keyed, reaction",
+            "import logging",
+            "",
+        ]
+        body = [line for p in self._policies for line in ["", "", *self._policy_fn(p, refs)]]
+        runtime = [name for name in ("feel", "inputs") if any(f"{name}." in line for line in body)]
+        lines += [
+            f"from shared import {', '.join([*runtime, 'keyed', 'reaction'])}",
             "from shared.errors import is_refusal",
             "from shared.events import decoded",
             "from shared.runtime import get_app",
         ]
-        handle_contexts = sorted({p.handle_context for p in self._resolvable_policies(model)})
-        for context in handle_contexts:
+        for context in sorted({event.bounded_context for p in self._policies for _, event in p.handles}):
             lines.append(self._module_import(context, "domain", refs[context]))
-        for policy in self._resolvable_policies(model):
-            lines += ["", ""] + self._policy_fn(model, policy, refs)
-        return _file(lines)
+        lines += ["", 'log = logging.getLogger("policies")', *t.REACT.splitlines()]
+        return _file(lines + body)
 
-    def _policy_fn(self, model: Model, policy: Policy, refs: dict[str, str]) -> list[str]:
-        handle = model.aggregate(policy.handle_context, policy.handle_aggregate)
-        emit = model.aggregate(policy.emit_context, policy.emit_aggregate)
-        command = next(c for c in emit.commands if c.name == policy.emit_command)
-        event = handle.event(policy.handle_event)
-        ref = refs[policy.handle_context]
-        is_create = command is emit.create_command()
+    def _policy_value(self, policy: r0005.PolicyPlan, source: Aggregate, event: Event, field: Field) -> tuple[str, bool] | None:
+        """What an event gives a command field (a mapping first, 0005) and whether it always does; None when nothing does."""
+        if field.name in policy.mapping:
+            return compile_to_python(policy.mapping[field.name], self._event_name), True
+        given = policy.by_name(source, event, field.name)
+        return None if given is None else (self._event_name(given.name), given.required)
 
-        source_id = f'str(data.get("{self._payload_key(handle.identity_field)}", ""))'
-        # A declared mapping (proposal 0005) wins per field; the rest falls back to the
-        # convention below, which is what that proposal documents as the default.
-        mapping = parse_mapping(policy.mapping) if policy.mapping else {}
+    def _event_name(self, name: str) -> str:
+        return f'data.get("{self._payload_key(name)}")'
 
-        args = []
-        target = None  # the id the command acts on; None while the create mints one per event
-        if not is_create:
-            args.append(source_id)
-            target = source_id
+    def _policy_data(self, policy: r0005.PolicyPlan, source: Aggregate, event: Event, command: Command) -> str:
+        entries = []
         for field in command.data:
-            if field.name in mapping:
-                # Mirror the fallback's accessor, defaults included: a payload is an untyped dict.
-                resolve = lambda name, f=field: (  # noqa: E731
-                    f'data.get("{self._payload_key(name)}", {default_literal(f)})'
-                )
-                value = coerce_payload(field, compile_to_python(mapping[field.name], resolve)[0])
-                # a mapped target identity of a mutate names the aggregate to load, not a data arg
-                if field.is_identity and not is_create:
-                    args[0] = value
-                else:
-                    args.append(value)
-                if field.is_identity:
-                    target = value
+            if field.name in policy.mapping:
+                entries.append(compile_mapping([(field.name, policy.mapping[field.name])], {field.name: field}, self._event_name)[1:-1])
                 continue
-            if field.is_identity:
-                # a policy-minted create inherits the source aggregate's id (usage.id = job.id)
-                if is_create:
-                    args.append(source_id)
-                    target = source_id
+            given = policy.by_name(source, event, field.name)
+            if given is None:
+                # an absent field takes the default of the command, when it has one
                 continue
-            if snake(field.name) == snake(f"{policy.handle_aggregate}-id"):
-                args.append(source_id)
-            elif event.data.has(field.name):
-                key = self._payload_key(field.name)
-                args.append(coerce_payload(field, f'data.get("{key}", {default_literal(field)})'))
-            else:
-                args.append(default_literal(field))
+            key = self._payload_key(given.name)
+            entries.append(f'"{field.name}": data.get("{key}")' if given.required
+                           else f'**inputs.stated("{field.name}", data, "{key}")')
+        return "{" + ", ".join(entries) + "}"
 
-        lane = self._policy_lane(command, target, "event.subject")
-        sid = s0000.policy_id(policy.name)
+    def _policy_fn(self, policy: r0005.PolicyPlan, refs: dict[str, str]) -> list[str]:
+        def const(event: Event) -> str:
+            return f"{refs[event.bounded_context]}.{self._aggregate_module_of(event)}.{self._event_const(event)}"
+
+        name, sid = snake(policy.name), s0000.policy_id(policy.name)
+        commands, targets = [], {}
+        for source, event in policy.handles:
+            sends, acts_on = [], []
+            for aggregate, command in policy.emits:
+                sends.append(f'            ("{command.name}", get_app().{self._run_name(command)}, '
+                             f"{self._policy_data(policy, source, event, command)}),")
+                identity = None if aggregate.free else command.data.field(aggregate.identity_field)
+                value = None if identity is None else self._policy_value(policy, source, event, identity)
+                if value is not None and value[0] not in acts_on:
+                    acts_on.append(value[0])
+            commands += [f"    if event.type == {const(event)}:", "        return [", *sends, "        ]"]
+            targets[const(event)] = acts_on
+        lines = [
+            f"{upper_const(policy.name)}_CONSTRAINTS = [",
+            *(f"    ({rule.name!r}, lambda data: {compile_predicate(rule.node, self._event_name)})," for rule in policy.constraints),
+            "]",
+            "", "",
+        ] if policy.constraints else []
         return [
-            f"def on_{snake(policy.name)}(event) -> None:",
-            f"    if event.type != {ref}.{self._event_const(event)}:",
-            "        return",
-            "    data = decoded(event)",
-            "    try:",
-            f'        with reaction.caused_by(reaction.causation_id("{sid}", event.id, 0)):',
-            f"            get_app().run_{snake(command.name)}({', '.join(args)})",
-            "    except Exception as error:",
-            "        if not is_refusal(error):",
-            "            raise",
-            f'        print(f"policy {policy.name}: {command.name} {{reaction.causation_id(\'{sid}\', event.id, 0)}} "',
-            '              f"refused ({error})", flush=True)',
-            "",
-            "",
-            f"def key_{snake(policy.name)}(event):",
-            *lane[:1],
-            f"    if event.type != {ref}.{self._event_const(event)}:",
-            "        return keyed.SKIP",
-            *([] if target is None else ["    data = decoded(event)"]),
-            *lane[1:],
+            *lines,
+            f"def _commands_{name}(event, data: dict) -> list:",
+            '    """What the policy sends for an event, in the order of the model."""',
+            *commands,
+            "    return []",
+            "", "",
+            f"def on_{name}(event) -> None:",
+            f'    _react("{policy.name}", "{sid}", {f"{upper_const(policy.name)}_CONSTRAINTS" if policy.constraints else "[]"}, '
+            f"_commands_{name}, event)",
+            "", "",
+            *self._policy_key_fn(policy, targets),
         ]
+
+    def _policy_key_fn(self, policy: r0005.PolicyPlan, targets: dict[str, list[str]]) -> list[str]:
+        """1002 section 9: a policy is ordered by the aggregate its command acts on, not by the subject of the event."""
+        head = [f"def key_{snake(policy.name)}(event):"]
+        ignored = [f"    if event.type not in ({''.join(f'{c}, ' for c in targets).strip()}):", "        return keyed.SKIP"]
+        if any(len(acts_on) > 1 for acts_on in targets.values()):
+            return [*head, '    """One event acts on several aggregates, so the events are handled one after the other."""',
+                    *ignored, f'    return "{policy.name}"']
+        if not any(targets.values()):
+            return [*head, '    """The command mints its target, a subject no other event acts on: one lane per source, in feed order."""',
+                    *ignored, "    return event.subject"]
+        lines = [*head, '    """The aggregate the command acts on: one lane per target, in feed order."""', *ignored,
+                 "    data = decoded(event)"]
+        for const, acts_on in targets.items():
+            if acts_on:
+                lines += [f"    if event.type == {const}:", f"        return str({acts_on[0]})"]
+        return [*lines, "    return event.subject"]
 
     # -- workers (0006, 0010) -----------------------------------------------------
 
@@ -1152,69 +1065,50 @@ class DjangoAppAdapter:
             share = '      APP_CPUS: "2"\n' if role == "api" else ""
             services.append(roles.fill(roles.ROLE, role=role, image=image, env=(share + env_lines).rstrip("\n"),
                                        extra=extra))
-        return roles.fill(roles.COMPOSE_HEAD, kind=self.store["kind"]) + "\n".join(services) + roles.COMPOSE_TAIL
+        secret = self.store["secret"][0]
+        return (roles.fill(roles.COMPOSE_HEAD, kind=self.store["kind"], secret=secret) + "\n".join(services)
+                + roles.fill(roles.COMPOSE_TAIL, secret=secret))
 
-    def _command_args(self, model: Model, cmd: Command, data: str = "data") -> str:
-        agg = model.aggregate(cmd.bounded_context, cmd.aggregate)
-        is_create = cmd is agg.create_command()
-        args = []
-        if not is_create:
-            args.append(f'str({data}.get("{agg.identity_field}", ""))')
-        for field in cmd.data:
-            if field.is_identity:
-                if is_create:
-                    args.append(f'str({data}.get("{field.name}", ""))')
-                continue
-            args.append(coerce_payload(field, f'{data}.get("{field.name}", {default_literal(field)})'))
-        return ", ".join(args)
+    def _compose_override(self) -> str:
+        _, variable, local = self.store["secret"]
+        return roles.fill(roles.COMPOSE_OVERRIDE, eventstore=self.store["local_service"], variable=variable, local=local)
 
     def _workers_module(self, model: Model) -> str:
         senders = [
-            f'    "{cmd.name}": lambda app, data: app.run_{snake(cmd.name)}({self._command_args(model, cmd)}),'
+            f'    "{cmd.domain}.{cmd.aggregate}.{cmd.name}": lambda app, data: app.{self._run_name(cmd)}(data),'
             for cmd in p0006.emitted_commands(model)
         ]
-        names = [f'    "{e.type}": "{e.name}",' for a in model.aggregates() for e in a.events]
-        lines = [
-            "from process_managers import DEFINITIONS as PROCESS_MANAGERS" if p0006.active(model) else "PROCESS_MANAGERS: list = []",
-            *self._handler_imports(model),
-        ]
-        imports = sorted(lines, key=lambda line: not line.startswith("from "))  # imports before stand-ins
-        return roles.fill(t.WORKERS, imports="\n".join(imports), senders="\n".join(senders), names="\n".join(names),
-                          ids=self._worker_ids(model))
+        imports = self._handler_imports(model)
+        managers = "PROCESS_MANAGERS: list = []"
+        if p0006.active(model):
+            imports = ["from process_managers import DEFINITIONS", "from shared.process_engine import ProcessManager", *imports]
+            managers = "PROCESS_MANAGERS = [ProcessManager(definition, send) for definition in DEFINITIONS]"
+        imports.sort(key=lambda line: not line.startswith("from "))  # imports before stand-ins
+        ids = {h: s0000.handler_id(h) for h in self._handler_names(model)}
+        return roles.fill(t.WORKERS, imports="\n".join(imports), senders="\n".join(senders), managers=managers,
+                          ids=json.dumps(ids, indent=4))
 
     def _shapes(self, model: Model) -> str:
-        """Event type -> payload key -> JSON type of every declared field (1002 §15)."""
-        shapes = {}
-        for aggregate in model.aggregates():
-            for event in aggregate.events:
-                shapes[event.type] = {self._payload_key(f.name): self._shape(f) for f in event.data}
-        return json.dumps(shapes, indent=4, sort_keys=True)
+        """Event type -> the schema of its payload (1002 section 15)."""
+        shapes = {e.type: object_schema(e.data, self._payload_key) for a in model.aggregates() for e in a.events}
+        return "{\n" + "".join(f"    {kind!r}: {shape!r},\n" for kind, shape in sorted(shapes.items())) + "}"
 
-    def _shape(self, field) -> str | dict:
-        """A field's JSON type, with the declared items of an array and properties of an object."""
-        if field.json_type == "array" and field.element is not None:
-            return {"type": "array", "items": self._shape(field.element)}
-        if field.json_type == "object" and field.nested:
-            return {"type": "object", "properties": {self._payload_key(f.name): self._shape(f) for f in field.nested}}
-        return field.json_type
-
-    def _ensure_indexes(self, model: Model, indent: str) -> str:
-        """The read models' index calls, one per context, for the boot and worker commands."""
+    def _readiness(self, model: Model) -> str:
         refs = self._projection_refs(model)
-        contexts = [c for c in model.bounded_contexts if c.read_models]
-        lines = []
-        for context in contexts:
-            ref = refs[context.name]
-            lines.append(f"{indent}{self._module_import(context.name, 'projections', ref)}")
-            lines.append(f"{indent}app.at_boot({ref}.prepare)")
-        return "\n".join(lines)
-
-    def _boot_command(self, model: Model) -> str:
-        return roles.fill(roles.BOOT_COMMAND, ensure_indexes=self._ensure_indexes(model, " " * 8))
+        imports, models = [], []
+        for context in model.bounded_contexts:
+            if context.read_models:
+                imports.append(self._module_import(context.name, "projections", refs[context.name]))
+            for rm in context.read_models:
+                models.append(f'    ("{s0000.read_model_id(rm.name)}", {refs[context.name]}.{self._model_const(rm)}),')
+        if p0006.active(model):
+            imports.append("from shared import workers")
+        return roles.fill(roles.READINESS, imports="\n".join(imports), models="\n".join(models),
+                          managers="workers.PROCESS_MANAGERS" if p0006.active(model) else "[]")
 
     def _worker_command(self, model: Model) -> str:
         refs = self._projection_refs(model)
-        policies = self._resolvable_policies(model)
+        policies = self._policies
         imports, subs = [], []
         for context in model.bounded_contexts:
             if not context.read_models:
@@ -1222,26 +1116,24 @@ class DjangoAppAdapter:
             ref = refs[context.name]
             imports.append(self._module_import(context.name, "projections", ref))
             for rm in context.read_models:
-                types = sorted({e.type for a in context.aggregates for e in a.events if rm.projects_event(e.name)})
+                types = sorted({event.type for _, event in self._projected(context, rm)})
                 subs.append(f'    feed.Subscription("{s0000.read_model_id(rm.name)}", frozenset({types!r}), '
                             f"{ref}.project_{snake(rm.name)}, {ref}.key_{snake(rm.name)}),")
         if policies:
             imports.append("import policies")
         for policy in policies:
-            handle = model.aggregate(policy.handle_context, policy.handle_aggregate)
-            event = handle.event(policy.handle_event)
-            subs.append(f'    feed.Subscription("{s0000.policy_id(policy.name)}", frozenset({[event.type]!r}), '
+            types = sorted({event.type for _, event in policy.handles})
+            subs.append(f'    feed.Subscription("{s0000.policy_id(policy.name)}", frozenset({types!r}), '
                         f"policies.on_{snake(policy.name)}, policies.key_{snake(policy.name)}),")
         workers = bool(self._worker_names(model)) or bool(p0006.active(model))
         if workers:
             imports.append("from shared import workers")
             subs.append("    *workers.SUBSCRIPTIONS,")
         return roles.fill(roles.WORKER_COMMAND, imports="\n".join(imports), subscriptions="\n".join(subs),
-                          ticks="[workers]" if p0006.active(model) else "[]",
-                          ensure_indexes=self._ensure_indexes(model, " " * 12))
+                          managers="workers.PROCESS_MANAGERS" if p0006.active(model) else "[]")
 
     def _cursor_module(self, model: Model) -> str:
-        policies = self._resolvable_policies(model)
+        policies = self._policies
         return roles.fill(roles.CURSOR, ids=json.dumps(s0000.ids(model, policies)),
                           at_end=json.dumps(s0000.at_end_ids(model, policies)),
                           renamed=json.dumps(s0000.renamed_ids(model, policies), indent=4))
@@ -1266,25 +1158,30 @@ class DjangoAppAdapter:
             "",
             f"Deliberately lean: no ORM. Events live in {self.store['kind']} (`shared/store.py`),",
             "read models, cursors and process instances in MongoDB. Django provides the HTTP edge,",
-            'the management commands (`boot`, `worker`, `ops`) and the dev window (0004)."""',
+            'the management commands (`boot`, `worker`, `ops`) and the dev window (1003)."""',
             "",
             "from __future__ import annotations",
             "",
             "import os",
+            "import secrets",
             "",
-            'SECRET_KEY = os.environ.get("SECRET_KEY", "dev-insecure-key-do-not-use-in-production")',
+            "# the app signs nothing: no sessions, no cookies",
+            'SECRET_KEY = os.environ.get("SECRET_KEY") or secrets.token_urlsafe(50)',
             'DEBUG = os.environ.get("APP_DEBUG", "1") == "1"',
+            "# /_dev/* and CORS for a domain console (1003); compose.override.yaml switches it on for local work",
+            'DEV_CONSOLE = os.environ.get("DEV_CONSOLE") == "true"',
             'ALLOWED_HOSTS = ["*"]',
             "",
             "INSTALLED_APPS = [",
             installed,
             "]",
             "",
-            "# CORS for the domain console (0004 §5); every unanswered error a JSON 500 (1001 M4).",
+            "# every unanswered error is a JSON 500 (1001 M4)",
             "MIDDLEWARE = [",
             '    "shared.otel.Tracing",',
             '    "shared.cors.CorsMiddleware",',
             '    "shared.errors.JsonErrors",',
+            '    "shared.readiness.Starting",',
             "]",
             "",
             'ROOT_URLCONF = "config.urls"',
@@ -1293,6 +1190,17 @@ class DjangoAppAdapter:
             "DATABASES: dict = {}",
             "",
             "USE_TZ = True",
+            'TIME_ZONE = "UTC"',
+            "",
+            "# everything goes to stderr: the stdout of `ops` is one JSON document",
+            "LOGGING = {",
+            '    "version": 1,',
+            '    "disable_existing_loggers": False,',
+            '    "formatters": {"line": {"format": "%(levelname)s %(name)s: %(message)s"}},',
+            '    "handlers": {"console": {"class": "logging.StreamHandler", "formatter": "line"}},',
+            '    "root": {"handlers": ["console"], "level": os.environ.get("LOG_LEVEL", "info").upper()},',
+            '    "loggers": {"django": {"handlers": ["console"], "level": "ERROR", "propagate": False}},',
+            "}",
         ])
 
     def _runtime(self, model: Model, primary: BoundedContext | None) -> str:
@@ -1319,9 +1227,9 @@ class DjangoAppAdapter:
 
     def _dev_views(self, model: Model) -> str:
         lines = [
-            '"""Dev-only window onto the app for an external domain console (0004): the model',
-            "catalog, the authoring BPMN, and the newest events. Not part of the domain API: gate",
-            'it out of production."""',
+            '"""Dev-only window onto the app for an external domain console (1003): the model',
+            "catalog, the authoring BPMN, and the newest events. Not part of the domain API: served",
+            'only with DEV_CONSOLE=true."""',
             "",
             "from __future__ import annotations",
             "",
@@ -1333,7 +1241,7 @@ class DjangoAppAdapter:
             "",
             "_HERE = Path(__file__).resolve().parent",
             "",
-            "# CloudEvents event type -> (aggregate name, ESDM event name) for the 0004 rows",
+            "# CloudEvents event type -> (aggregate name, ESDM event name) for the 1003 rows",
             "_EVENTS = {",
         ]
         for aggregate in model.aggregates():
@@ -1346,7 +1254,7 @@ class DjangoAppAdapter:
     # -- GWT tests over the pure deciders -----------------------------------------
 
     def _test(self, model: Model, feature: Feature) -> str:
-        aggregate = model.aggregate(feature.bounded_context, feature.aggregate)
+        aggregate = known(model.aggregate(feature.bounded_context, feature.aggregate))
         single = self._single_aggregate(model, aggregate)
         has_rejection = any(s.is_rejection() for s in feature.scenarios)
         lines = [
@@ -1385,7 +1293,7 @@ class DjangoAppAdapter:
                 f"    state = {module}.{apply_fn}(",
                 "        state,",
                 f"        DomainEvent(domain.{self._event_const(event)}, "
-                f"{self._data_literal(event.data, example.data)}),",
+                f"{self._data_literal(event.data, example.data, self._payload_key)}),",
                 "    )",
             ]
         cmd = next((c for c in aggregate.commands if c.name == scenario.command_name), None)
@@ -1427,18 +1335,16 @@ class DjangoAppAdapter:
     def _decider_call(self, aggregate: Aggregate, cmd: Command | None, data: dict) -> str:
         if cmd is None:
             return "[]"
-        args = ["state"]
-        for field in cmd.data:
-            if field.is_identity:
-                continue
-            args.append(_py_literal(data.get(field.name, self._zero_value(field))))
-        return f"domain.{self._aggregate_module(aggregate)}.decide_{snake(cmd.name)}({', '.join(args)})"
+        return f"domain.{self._aggregate_module(aggregate)}.decide_{snake(cmd.name)}(state, {self._data_literal(cmd.data, data, str)})"
 
-    def _data_literal(self, fields, data: dict) -> str:
+    def _data_literal(self, fields, data: dict, key) -> str:
+        """The declared fields a scenario gives, and the empty value of a required one it leaves out."""
         parts = []
         for field in fields:
-            value = data.get(field.name, self._zero_value(field))
-            parts.append(f'"{self._payload_key(field.name)}": {_py_literal(value)}')
+            if field.name in data:
+                parts.append(f'"{key(field.name)}": {_py_literal(data[field.name])}')
+            elif field.required and not field.is_identity:
+                parts.append(f'"{key(field.name)}": {default_literal(field)}')
         return "{" + ", ".join(parts) + "}"
 
     def _declared_literal(self, fields, data: dict) -> str:
@@ -1481,8 +1387,8 @@ class DjangoAppAdapter:
             "",
             "## Roles",
             "",
-            "One image, `APP_ROLE` picks the role: `api` (HTTP: commands, queries, `/health`,",
-            "`/_dev/*`), `worker` (subscriptions and the process engine, no HTTP) or `all` (both, for",
+            "One image, `APP_ROLE` picks the role: `api` (HTTP: commands, queries, `/health`),",
+            "`worker` (subscriptions and the process engine, no HTTP) or `all` (both, for",
             "local debugging). Each role probes its stores at boot and exits 78 on a configuration",
             "error (a wrong credential, a missing database, an unknown host).",
             "",
@@ -1499,8 +1405,33 @@ class DjangoAppAdapter:
             "",
             "```sh",
             "docker compose up -d --build      # eventstore + readstore + api (:8080) + worker",
-            "curl -s localhost:8080/health",
+            "curl -s localhost:8080/health/ready",
             "```",
+            "",
+            "`docker compose up` also reads `compose.override.yaml`: a known secret for the event store, both",
+            "stores and the api on 127.0.0.1, and the domain console.",
+            "",
+            "## Deploy and operate",
+            "",
+            f"- `{self.store['secret'][0]}=... docker compose -f compose.yaml up -d` starts the stack without the",
+            "  local settings. It publishes the port of the api only, and refuses to start without the variable.",
+            "  A plain `docker compose up` is for local work: it opens the stores and the console.",
+            "- The read store (MongoDB) has no login. It can be reached inside the compose network only: keep",
+            "  other services out of it.",
+            "- On `docker compose stop` the api answers the requests it has, for up to 8 s, and the worker",
+            "  finishes the events it has started and saves its cursors.",
+            "- Run one worker. With several every event still has its effect once, but an outbound call may go",
+            "  out once per worker, with the same `Idempotency-Key`.",
+            "- Restore both stores from the same moment, or a read store that is older than the event store, never",
+            "  a newer one: the worker refuses to start (exit 78) when the event store is not the one its read",
+            "  store has read. When only the newer read store is left, stop the app and empty it: the read models",
+            "  are built again from the first event. Policies, process managers and outbound handlers begin at the",
+            "  newest event. They send nothing twice, but what they had not handled is passed over, and running",
+            "  process instances are gone with their timers.",
+            "- A command that answers 503 may be stored or not. Repeat a create with an id of your own, and read",
+            "  before you repeat a change.",
+            "- `GET /health` answers 200 also when something is wrong: read `status`. `worker` is `DEGRADED` when no",
+            "  worker was heard of for 60 s.",
             "",
             "Run the write-side lifecycle tests (in memory, no services):",
             "",
@@ -1511,8 +1442,9 @@ class DjangoAppAdapter:
             "",
             "## Domain console",
             "",
-            "The app serves the **domain-console contract** (esdm-extensions 0004) in dev:",
-            "`GET /_dev/catalog`, `GET /_dev/bpmn` and `GET /_dev/events`, plus permissive CORS.",
+            "With `DEV_CONSOLE=true` (set by `compose.override.yaml`) the app serves the **domain-console",
+            "contract** (esdm-extensions 1003): `GET /_dev/catalog`, `GET /_dev/bpmn` and `GET /_dev/events`,",
+            "plus permissive CORS. Without it these paths answer 404.",
             "Point the stack-agnostic **esdm-vue-reader** viewer at `http://localhost:8080`.",
         ])
 
@@ -1527,22 +1459,3 @@ class DjangoEventSourcingDbAdapter(DjangoAppAdapter):
     """Events in EventSourcingDB, everything else in MongoDB."""
 
     store = stores.ESDB
-
-
-def feel_guard(when: str, receiver: str = "self") -> tuple[str, str, list[str]]:
-    """Compile a FEEL guard to (python-expr that holds when the guard refuses, human
-    requirement, prelude lines).
-
-    Temporal niladics compare as ISO strings — lexicographic order == date order,
-    and the model's date fields are ISO strings on every stack (C4)."""
-    from ...feel import compile_to_python, parse
-
-    expr, uses_today, uses_now = compile_to_python({"t": "not", "e": parse(when)}, lambda name: f"{receiver}.{snake(name)}")
-    prelude: list[str] = []
-    if uses_today or uses_now:
-        prelude.append("import datetime as _dt")
-    if uses_today:
-        prelude.append("today = _dt.date.today().isoformat()")
-    if uses_now:
-        prelude.append("now = _dt.datetime.now(_dt.timezone.utc).isoformat()")
-    return expr, when, prelude

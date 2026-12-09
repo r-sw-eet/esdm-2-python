@@ -13,93 +13,53 @@ import json
 import sys
 from pathlib import Path
 
-import yaml
-
-from .feel import FeelError, parse, validate
-from .mapping import parse as parse_mapping
-from .mapping import validate as validate_mapping
-from .model import Model, create_model, load_directory
-from .project import AdapterRegistry
-from . import boundaries as b0007
-from . import external as x0010
-from . import process_managers as p0006
-from . import queries as q0008
+from . import gates, servers
 from . import lint as esdm_lint
-from . import servers, statemachine_lint
+from .model import Findings, ModelError, read_yaml
+from .project import AdapterRegistry
+
+# Every key the family knows, with the keys below it; an option of another generator is not unknown.
+_KNOWN = {
+    "": ("target", "model", "out", "wiring", "lint", "options"),
+    "lint": ("strict",),
+    "options": ("appName", "source", "namespace", "basePackage", "rules", "reactions", "server"),
+    "options.rules": ("lang",),
+}
 
 
-def _load_config(app_dir: Path) -> dict:
-    config_file = app_dir / "esdmgen.yaml"
-    if not config_file.exists():
-        return {}
-    loaded = yaml.safe_load(config_file.read_text())
-    return loaded if isinstance(loaded, dict) else {}
-
-
-
-def _validate_reaction_mappings(model: Model) -> list[str]:
-    """Proposal 0005: a mapping may assign only fields the emitted command declares, must produce
-    every required one, and its expressions bind against the handled event's payload."""
-    errors: list[str] = []
-    for policy in model.policies:
-        if not policy.mapping:
+def _config(app_dir: Path) -> tuple[dict, Findings]:
+    """The `esdmgen.yaml` of an app; without the file the flags carry the configuration."""
+    file, found = app_dir / "esdmgen.yaml", Findings()
+    if not file.exists():
+        return {}, found
+    try:
+        documents = read_yaml(file.read_text(encoding="utf-8"), "esdmgen.yaml")
+        if len(documents) > 1:
+            raise ModelError("esdmgen.yaml: the file has more than one document")
+    except (ModelError, UnicodeDecodeError) as error:
+        return {}, Findings([f"core: {error}"])
+    config = documents[0] if documents else {}
+    for path, keys in _KNOWN.items():
+        value: object = config
+        for key in filter(None, path.split(".")):
+            value = value.get(key) if isinstance(value, dict) else None
+        if value is None:
             continue
-        handled = model.aggregate(policy.handle_context, policy.handle_aggregate)
-        emitting = model.aggregate(policy.emit_context, policy.emit_aggregate)
-        if handled is None or emitting is None:
-            continue
-        event = handled.event(policy.handle_event)
-        command = next((c for c in emitting.commands if c.name == policy.emit_command), None)
-        if event is None or command is None:
-            continue
-
-        try:
-            mapping = parse_mapping(policy.mapping)
-        except FeelError as error:
-            errors.append(f"{policy.name}: {error}")
-            continue
-
-        declared = [f.name for f in command.data]
-        for key in mapping:
-            if key not in declared and key != emitting.identity_field:
-                shown = ", ".join(declared) or "nothing"
-                errors.append(
-                    f'{policy.name}: "{key}" is not a field of command "{command.name}" (declared: {shown})'
-                )
-        for field in command.data:
-            if field.required and field.name not in mapping:
-                errors.append(
-                    f'{policy.name}: required field "{field.name}" of command "{command.name}" '
-                    "is not assigned by the mapping"
-                )
-        errors.extend(
-            f"{policy.name}: {error}"
-            for error in validate_mapping(mapping, {f.name for f in event.data}, {f.name: f.json_type for f in event.data})
-        )
-
-    return errors
+        if not isinstance(value, dict):
+            return {}, Findings([f"core: esdmgen.yaml: `{path}` is not a mapping"])
+        found.warnings += [f"core: esdmgen.yaml: nothing reads the key `{f'{path}.' if path else ''}{key}`"
+                           for key in value if key not in keys]
+    return config, found
 
 
-def _validate_feel(model: Model) -> list[str]:
-    errors: list[str] = []
-    for aggregate in model.aggregates():
-        sm = aggregate.state_machine
-        if sm is None:
-            continue
-        allowed = {f.name for f in aggregate.state} | {"status"}
-        # The arithmetic gate needs the declared types, which the binder never had.
-        types = {f.name: f.json_type for f in aggregate.state}
-        for admit in sm.admits:
-            if not admit.when:
-                continue
-            try:
-                errors.extend(
-                    f"{aggregate.name}/{admit.command}: {msg}"
-                    for msg in validate(parse(admit.when), allowed, types)
-                )
-            except FeelError as exc:
-                errors.append(f"{aggregate.name}/{admit.command}: {exc}")
-    return errors
+def _report(found: Findings, strict: bool) -> bool:
+    """Prints every finding as `error <code>: ...` or `warning <code>: ...`; with --strict a warning is an error."""
+    errors = [*found.errors, *(found.warnings if strict else [])]
+    for warning in [] if strict else found.warnings:
+        print(f"  warning {warning}", file=sys.stderr)
+    for error in errors:
+        print(f"  error {error}", file=sys.stderr)
+    return not errors
 
 
 def _lint(model_dir: Path, strict: bool) -> bool:
@@ -127,70 +87,44 @@ def _lint(model_dir: Path, strict: bool) -> bool:
     return True
 
 
+def _stop(why: str) -> int:
+    print(f"{why} - aborting before generation.", file=sys.stderr)
+    return 1
+
+
 def _generate(args: argparse.Namespace) -> int:
     app_dir = Path(args.app_dir)
-    config = _load_config(app_dir)
+    config, found = _config(app_dir)
+    strict = bool(args.strict or (config.get("lint") or {}).get("strict", False))
+    if not _report(found, strict):
+        return _stop("The configuration breaks a rule")
     registry = AdapterRegistry.with_defaults()
-
     target = args.target or config.get("target") or registry.all()[0].name()
-    model_dir = app_dir / (args.model or config.get("model", "model"))
-    out_dir = Path(args.out) if args.out else app_dir / config.get("out", "generated")
-
+    model_dir = app_dir / (args.model or config.get("model") or "model")
+    out_dir = Path(args.out) if args.out else app_dir / (config.get("out") or "generated")
+    if target not in {known.name() for known in registry.all()}:
+        print(f"unknown target {target!r}; known: {', '.join(known.name() for known in registry.all())}", file=sys.stderr)
+        return 1
     adapter = registry.get(target)
-    strict = bool(getattr(args, "strict", False) or (config.get("lint") or {}).get("strict", False))
 
     # --skip-lint skips only the external esdm lint; the generator's own gates below always run
-    if not getattr(args, "skip_lint", False) and not _lint(model_dir, strict):
+    if not args.skip_lint and not _lint(model_dir, strict):
         return 1
-
-    documents = load_directory(model_dir)
-    model = create_model(documents)
-    wiring = Path(args.wiring) if getattr(args, "wiring", None) else x0010.wiring_dir(model_dir)
-    model.outbound, model.inbound, wiring_errors = x0010.load_wiring(wiring)
-
-    machine_errors, machine_warnings = statemachine_lint.validate(model, strict)
-    for warning in machine_warnings:
-        print(f"warning: {warning}", file=sys.stderr)
-    if machine_errors:
-        print("Aggregate state machine errors (proposal 0001):", file=sys.stderr)
-        for error in machine_errors:
-            print(f"  - {error}", file=sys.stderr)
-        return 1
-
-    feel_errors = _validate_feel(model)
-    if feel_errors:
-        print("FEEL guard errors:", file=sys.stderr)
-        for error in feel_errors:
-            print(f"  - {error}", file=sys.stderr)
-        return 1
-
-    mapping_errors = _validate_reaction_mappings(model)
-    if mapping_errors:
-        print("Reaction mapping errors:", file=sys.stderr)
-        for error in mapping_errors:
-            print(f"  - {error}", file=sys.stderr)
-        return 1
-
-    gates = [
-        ("Query errors (proposals 0008/0009)", q0008.validate(model)),
-        ("Consistency boundary errors (proposal 0007)", b0007.validate(model)),
-        ("Process manager errors (proposal 0006)", p0006.validate(model)),
-        ("External system errors (proposal 0010)", wiring_errors + x0010.validate(model)),
-    ]
-    for title, errors in gates:
-        if errors:
-            print(f"{title}:", file=sys.stderr)
-            for error in errors:
-                print(f"  - {error}", file=sys.stderr)
-            return 1
-    for warning in b0007.warnings(model) + p0006.warnings(model) + x0010.warnings(model):
-        print(f"warning: {warning}", file=sys.stderr)
 
     options = dict(config.get("options") or {})
+    wiring = Path(args.wiring) if args.wiring else app_dir / str(config["wiring"]) if config.get("wiring") else None
+    try:
+        model = gates.read(model_dir, options, wiring)
+    except (ModelError, UnicodeDecodeError) as error:
+        _report(Findings([f"core: {error}"]), strict)
+        return _stop("The model cannot be read")
+    if not _report(gates.findings(model), strict):
+        return _stop("The model breaks a rule")
+
     authoring = sorted(app_dir.glob("authoring/*.bpmn"))
     if authoring:
         options["bpmnSource"] = authoring[0].read_text()
-    if getattr(args, "server", None):
+    if args.server:
         options["server"] = args.server
     try:
         servers.choose(options)
@@ -198,9 +132,8 @@ def _generate(args: argparse.Namespace) -> int:
         print(f"Option error: {error}", file=sys.stderr)
         return 1
 
-    project = adapter.generate(model, options)
     destination = out_dir / adapter.slug()
-    written = project.write_to(destination)
+    written = adapter.generate(model, options).write_to(destination)
     for path in sorted(written):
         print(path)
     print(f"{len(written)} files -> {destination}")

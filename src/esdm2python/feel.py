@@ -1,20 +1,24 @@
-"""A tiny FEEL subset (esdm-extensions proposal 0002) for command guards.
+"""The FEEL subset of esdm-extensions proposal 0002.
 
-Supports comparisons (`= != < <= > >=`), `and`/`or`/`not(...)`, membership
-(`x in [a, b]`), parentheses, literals, field identifiers, and niladic
-`today()`/`now()`. Ported from the sibling generators' `feel/` package:
-lex -> recursive-descent parse -> validate (bind identifiers) -> compile to a
-Python boolean expression. Precedence: or < and < comparison < primary.
+Lex, recursive-descent parse, check names and types against the schemas of the model, compile to
+Python over the emitted runtime (`shared/feel.py`). Precedence: or < and < comparison < primary.
 """
 
 from __future__ import annotations
 
+import functools
 import re
-from typing import Callable
+from collections.abc import Callable, Iterable, Iterator
+from dataclasses import dataclass
+from pathlib import Path
+
+from .model import Field
+from .runtime import feel as runtime
+from .runtime.values import same
 
 _TOKEN = re.compile(
     r"""(?P<ws>\s+)
-      | (?P<num>\d+(?:\.\d+)?)
+      | (?P<num>[0-9]+(?:\.[0-9]+)?)
       | (?P<str>"[^"]*")
       | (?P<range>\.\.)
       | (?P<dot>\.)
@@ -28,9 +32,7 @@ _TOKEN = re.compile(
 _KEYWORDS = {"and", "or", "not", "in", "between", "if", "then", "else", "every", "some", "satisfies", "true", "false", "null", "today", "now"}
 _FUNCTIONS = {"date", "duration", "contains", "count", "sum"}
 _COMPARISONS = {"=", "!=", "<", "<=", ">", ">="}
-_NEGATED = {"=": "!=", "!=": "="}
-_IDENTITY = {"==": "is", "!=": "is not"}
-_SINGLETONS = {"null", "bool"}
+RUNTIME_SOURCE = Path(runtime.__file__).read_text()
 
 
 def _range(value: dict, low: dict, high: dict) -> dict:
@@ -53,7 +55,7 @@ def tokenize(source: str) -> list[tuple[str, str]]:
         if match is None:
             raise FeelError(f"unexpected character at {pos}: {source[pos:pos + 10]!r}")
         pos = match.end()
-        kind = match.lastgroup
+        kind = match.lastgroup or ""
         if kind == "ws":
             continue
         value = match.group()
@@ -66,8 +68,9 @@ def tokenize(source: str) -> list[tuple[str, str]]:
 
 
 class _Parser:
-    def __init__(self, tokens: list[tuple[str, str]]) -> None:
+    def __init__(self, tokens: list[tuple[str, str]], contexts: bool) -> None:
         self.tokens = tokens
+        self.contexts = contexts
         self.i = 0
 
     def _peek(self) -> tuple[str, str]:
@@ -75,13 +78,20 @@ class _Parser:
 
     def _next(self) -> tuple[str, str]:
         token = self.tokens[self.i]
-        self.i += 1
+        if token[0] != "eof":
+            self.i += 1
         return token
 
     def _expect(self, value: str) -> None:
         kind, got = self._next()
         if got != value:
             raise FeelError(f"expected {value!r}, got {got!r}")
+
+    def _name(self) -> str:
+        kind, value = self._next()
+        if kind not in ("name", "kw"):
+            raise FeelError(f"expected a name, got {value!r}")
+        return value
 
     def parse(self) -> dict:
         node = self._or()
@@ -93,7 +103,7 @@ class _Parser:
         # `every x in xs satisfies p` and its `some` twin bind the variable for the predicate only.
         if self._peek() in (("kw", "every"), ("kw", "some")):
             every = self._next()[1] == "every"
-            variable = self._next()[1]
+            variable = self._name()
             if self._peek() != ("kw", "in"):
                 raise FeelError('expected "in" in a quantified expression')
             self._next()
@@ -177,8 +187,7 @@ class _Parser:
                 self._expect("]")
                 node = {"t": "filter", "target": node, "cond": condition}
                 continue
-            _, prop = self._next()
-            node = {"t": "path", "target": node, "property": prop}
+            node = {"t": "path", "target": node, "property": self._name()}
         return node
 
     def _two_word_function(self, kind: str, value: str) -> str | None:
@@ -226,6 +235,9 @@ class _Parser:
     def _membership(self, node: dict) -> dict:
         """`x in [a, b]` stays a membership test; `x in [1..10]` desugars to a range."""
         self._expect("[")
+        if self._peek() == ("punc", "]"):
+            self._next()
+            return {"t": "in", "e": node, "list": []}
         first = self._primary()
         if self._peek() == ("range", ".."):
             self._next()
@@ -253,7 +265,7 @@ class _Parser:
             node = self._or()
             self._expect(")")
             return node
-        if (kind, value) == ("punc", "{"):
+        if (kind, value) == ("punc", "{") and self.contexts:
             return self._context()
         if (kind, value) == ("kw", "not"):
             self._expect("(")
@@ -286,52 +298,131 @@ class _Parser:
         raise FeelError(f"unexpected token {value!r}")
 
 
-def parse(source: str) -> dict:
-    return _Parser(tokenize(source)).parse()
-
-
-def identifiers(node: dict) -> list[str]:
-    found: list[str] = []
-
-    def walk(n: dict) -> None:
-        t = n["t"]
-        if t == "id":
-            found.append(n["name"])
-        elif t in ("or", "and"):
-            walk(n["l"]); walk(n["r"])
-        elif t == "bin":
-            walk(n["l"]); walk(n["r"])
-        elif t in ("not", "neg"):
-            walk(n["e"])
-        elif t == "cond":
-            walk(n["c"]); walk(n["a"]); walk(n["b"])
-        elif t == "call":
-            for argument in n.get("args", []):
-                walk(argument)
-        elif t == "path":
-            walk(n["target"])
-        elif t == "quant":
-            walk(n["collection"])
-        elif t == "filter":
-            # names inside the condition may be the item's own entries
-            walk(n["target"])
-        elif t == "ctx":
-            for _, value in n["entries"]:
-                walk(value)
-        elif t == "in":
-            walk(n["e"])
-            for item in n["list"]:
-                walk(item)
-
-    walk(node)
-    return found
+def parse(source: str, contexts: bool = False) -> dict:
+    """The expression; a context literal is no value of it, only the shape of a reaction rule (0006) and a payload (0010)."""
+    return _Parser(tokenize(source), contexts).parse()
 
 
 _ARITY = {"today": 0, "now": 0, "date": 1, "duration": 1, "starts with": 2, "ends with": 2,
           "contains": 2, "count": 1, "sum": 1, "list contains": 2}
 
 
-def _children(node: dict):
+@dataclass(frozen=True)
+class Type:
+    """What an expression gives, as far as the schemas of the model tell. `kind` is any, null, boolean,
+    number, string, list, object or duration."""
+
+    kind: str
+    whole: bool | None = None  # False is a quotient or a fraction, None is not known
+    time: str | None = None  # date or date-time, by `format` or as the result of a date function
+    values: tuple | None = None
+    literal: bool = False
+    item: Type | None = None
+    of: dict[str, Type] | None = None  # None: an object that declares no properties
+
+    def __str__(self) -> str:
+        return ("an " if self.kind == "object" else "a ") + self.kind
+
+
+Scope = dict[str, Type]
+ANY, NULL, BOOLEAN = Type("any"), Type("null"), Type("boolean")
+WHOLE, DURATION = Type("number", whole=True), Type("duration")
+
+
+def schema_type(raw) -> Type:
+    """The type a JSON Schema declares; what it leaves open is `any`."""
+    schema = raw if isinstance(raw, dict) else {}
+    stated = schema.get("type")
+    kinds = [kind for kind in (stated if isinstance(stated, list) else [stated]) if kind != "null"]
+    values = None
+    if isinstance(schema.get("enum"), list):
+        values = tuple(schema["enum"])
+    elif "const" in schema:
+        values = (schema["const"],)
+    kind = kinds[0] if len(kinds) == 1 else None
+    if kind == "string":
+        time = schema.get("format") if schema.get("format") in ("date", "date-time") else None
+        return Type("string", time=time, values=values)
+    if kind in ("integer", "number"):
+        return Type("number", whole=True if kind == "integer" else None, values=values)
+    if kind == "boolean":
+        return BOOLEAN
+    if kind == "array":
+        return Type("list", item=schema_type(schema.get("items")))
+    if kind == "object":
+        properties = schema.get("properties")
+        return Type("object", of=None if properties is None else {
+            str(name): schema_type(inner) for name, inner in (properties if isinstance(properties, dict) else {}).items()})
+    return ANY
+
+
+def scope_of(fields: Iterable[Field]) -> Scope:
+    return {field.name: schema_type(field.schema) for field in fields}
+
+
+def _is_open(type_: Type) -> bool:
+    return type_.kind in ("any", "null")
+
+
+def _merged(a: Type, b: Type) -> Type:
+    if a.kind == "null":
+        return b
+    if b.kind == "null":
+        return a
+    if a.kind != b.kind:
+        return ANY
+    values = a.values + b.values if a.values is not None and b.values is not None else None
+    if a.kind == "number":
+        whole = False if a.whole is False or b.whole is False else True if a.whole and b.whole else None
+        return Type("number", whole=whole, values=values)
+    if a.kind == "string":
+        time = a.time if a.time == b.time else "date-time" if a.time and b.time else None
+        return Type("string", time=time, values=values)
+    if a.kind == "list":
+        return Type("list", item=_merged(a.item or ANY, b.item or ANY))
+    if a.kind == "object":
+        return Type("object", of=None if a.of is None or b.of is None else common_scope([a.of, b.of]))
+    return a
+
+
+def mismatch(given: Type, to: Type) -> str | None:
+    """Why a value of one type can never be one of the other, at any depth; None when it can."""
+    if _is_open(given) or _is_open(to):
+        return None
+    if given.kind != to.kind:
+        return f"is {given}, not {to}"
+    if given.kind == "list":
+        inner = mismatch(given.item or ANY, to.item or ANY)
+        return None if inner is None else f"has items of which each {inner}"
+    if given.kind == "object":
+        for name, wanted in (to.of or {}).items():
+            inner = mismatch(given.of[name], wanted) if given.of is not None and name in given.of else None
+            if inner is not None:
+                return f'has a "{name}" that {inner}'
+    return None
+
+
+def reads_clock(node: dict) -> bool:
+    """Whether the expression reads the clock: what it says changes without any event."""
+    return node["t"] == "call" and node["fn"] in ("today", "now") or any(reads_clock(child) for child in _children(node))
+
+
+def common_scope(scopes: list[Scope]) -> Scope:
+    """The common type of one name in several scopes; a name that one of them lacks is left out."""
+    names = [name for name in scopes[0] if all(name in scope for scope in scopes)] if scopes else []
+    return {name: functools.reduce(_merged, (scope[name] for scope in scopes)) for name in names}
+
+
+def union_scope(scopes: Iterable[Scope]) -> Scope:
+    """Every name of several scopes, with the common type where two of them have it."""
+    out: Scope = {}
+    for scope in scopes:
+        for name, type_ in scope.items():
+            out[name] = _merged(out[name], type_) if name in out else type_
+    return out
+
+
+def _children(node: dict) -> Iterator[dict]:
     """Every FEEL node directly under `node`, whatever its kind (contexts and filters too)."""
     for value in node.values():
         if isinstance(value, dict) and "t" in value:
@@ -344,202 +435,369 @@ def _children(node: dict):
                     yield from (v for v in item if isinstance(v, dict) and "t" in v)
 
 
-def _calls(node: dict, errors: list[str]) -> None:
-    if node.get("t") == "call":
-        arity = _ARITY.get(node["fn"])
-        if arity is None:
-            errors.append(f'unknown function "{node["fn"]}"')
-        elif arity != len(node.get("args", [])):
-            plural = "" if arity == 1 else "s"
-            errors.append(f'{node["fn"]} takes {arity} argument{plural}, got {len(node.get("args", []))}')
-    for child in _children(node):
-        _calls(child, errors)
+_ARITHMETIC = ("+", "-", "*", "/")
+_ORDER = ("<", "<=", ">", ">=")
 
 
-def type_errors(node: dict, field_types: dict[str, str] | None = None) -> list[str]:
-    """The 0002 gates that need no binder: known functions and their arity, arithmetic on declared
-    types (keys `name` or `root.name`), division by a literal zero. Every FEEL site runs them."""
-    errors: list[str] = []
-    _arithmetic(node, field_types or {}, errors)
-    _calls(node, errors)
-    return errors
+def _told(node: dict) -> str:
+    """The text of a name or a path, else what the expression is."""
+    kind = node["t"]
+    if kind == "id":
+        return f'"{node["name"]}"'
+    if kind == "path":
+        target = _told(node["target"])
+        return f'{target[:-1]}.{node["property"]}"' if target.endswith('"') else f'"{node["property"]}"'
+    if kind == "str":
+        return f'the text "{node["v"]}"'
+    if kind in ("num", "bool"):
+        return str(node["v"]).lower()
+    return f'{node["fn"]}()' if kind == "call" else "the expression"
 
 
-def _quantified(node: dict, allowed: set[str], errors: list[str]) -> None:
-    """A quantifier's variable is in scope for its predicate only."""
-    if node.get("t") == "quant":
-        errors.extend(
-            f'unknown field "{name}"'
-            for name in identifiers(node["predicate"])
-            if name not in allowed | {node["variable"]}
-        )
-    for key in ("l", "r", "e", "c", "a", "b", "target", "collection"):
-        if isinstance(node.get(key), dict):
-            _quantified(node[key], allowed, errors)
-    for item in node.get("list", []) + node.get("args", []):
-        _quantified(item, allowed, errors)
+def _is_name(node: dict) -> bool:
+    return node["t"] in ("id", "path")
 
 
-def validate(node: dict, allowed_fields: set[str], field_types: dict[str, str] | None = None) -> list[str]:
-    errors = [f'unknown field "{name}"' for name in identifiers(node) if name not in allowed_fields]
-    _quantified(node, allowed_fields, errors)
-    _arithmetic(node, field_types or {}, errors)
-    _calls(node, errors)
-    return errors
+def _is_literal_date(type_: Type) -> bool:
+    return type_.kind == "string" and type_.literal and runtime.date((type_.values or ("",))[0]) is not None
 
 
-_ARITHMETIC = {"+", "-", "*", "/"}
+def _is_time(*types: Type) -> bool:
+    return any(type_.kind == "string" and type_.time is not None for type_ in types)
 
 
-def _arithmetic(node: dict, types: dict[str, str], errors: list[str]) -> None:
-    """The arithmetic gates of 0002's 2026-08-14 amendment: an operand declared string or boolean
-    is not arithmetic, and a literal zero divisor never is. An absent type skips the type check."""
-    t = node.get("t")
-    if t == "bin":
-        if node["op"] in _ARITHMETIC:
-            _operand(node["l"], types, errors)
-            _operand(node["r"], types, errors)
-            if node["op"] == "/" and node["r"].get("t") == "num" and node["r"]["v"] == 0:
-                errors.append("division by a literal zero")
-        _arithmetic(node["l"], types, errors)
-        _arithmetic(node["r"], types, errors)
-    elif t in {"or", "and"}:
-        _arithmetic(node["l"], types, errors)
-        _arithmetic(node["r"], types, errors)
-    else:
-        for child in _children(node):
-            _arithmetic(child, types, errors)
+class _Check:
+    def __init__(self) -> None:
+        self.errors: list[str] = []
 
+    def fail(self, message: str) -> Type:
+        self.errors.append(message)
+        return ANY
 
-def _operand(node: dict, types: dict[str, str], errors: list[str]) -> None:
-    name = None
-    if node.get("t") == "id":
+    def type(self, node: dict, scope: Scope) -> Type:
+        return getattr(self, "_" + node["t"])(node, scope)
+
+    def _str(self, node: dict, scope: Scope) -> Type:
+        return Type("string", values=(node["v"],), literal=True)
+
+    def _num(self, node: dict, scope: Scope) -> Type:
+        return Type("number", whole=float(node["v"]).is_integer(), values=(node["v"],), literal=True)
+
+    def _bool(self, node: dict, scope: Scope) -> Type:
+        return BOOLEAN
+
+    def _null(self, node: dict, scope: Scope) -> Type:
+        return NULL
+
+    def _id(self, node: dict, scope: Scope) -> Type:
         name = node["name"]
-    elif node.get("t") == "path" and node["target"].get("t") == "id":
-        name = f'{node["target"]["name"]}.{node["property"]}'
-    declared = types.get(name) if name else None
-    if declared in {"string", "boolean"}:
-        errors.append(f'arithmetic on the {declared} field "{name}"')
-    if node.get("t") in {"str", "bool"}:
-        errors.append("arithmetic on a " + ("string" if node["t"] == "str" else "boolean") + " literal")
+        if name in scope:
+            return scope[name]
+        return scope["*"] if "*" in scope else self.fail(f'unknown field "{name}"')
+
+    def _ctx(self, node: dict, scope: Scope) -> Type:
+        return self.fail("a context literal is no value")
+
+    def _or(self, node: dict, scope: Scope) -> Type:
+        self.boolean(node["l"], scope, f'a side of "{node["t"]}"')
+        self.boolean(node["r"], scope, f'a side of "{node["t"]}"')
+        return BOOLEAN
+
+    _and = _or
+
+    def _not(self, node: dict, scope: Scope) -> Type:
+        self.boolean(node["e"], scope, "the argument of not()")
+        return BOOLEAN
+
+    def _neg(self, node: dict, scope: Scope) -> Type:
+        return self.number(node["e"], scope) or ANY
+
+    def _cond(self, node: dict, scope: Scope) -> Type:
+        self.boolean(node["c"], scope, 'the condition of "if"')
+        return _merged(self.type(node["a"], scope), self.type(node["b"], scope))
+
+    def _quant(self, node: dict, scope: Scope) -> Type:
+        item = self.list(node["collection"], scope, '"every"' if node["every"] else '"some"')
+        self.boolean(node["predicate"], {**scope, node["variable"]: item}, 'the condition after "satisfies"')
+        return BOOLEAN
+
+    def _filter(self, node: dict, scope: Scope) -> Type:
+        item = self.list(node["target"], scope, "a filter")
+        properties = item.of or {} if item.kind == "object" else {}
+        node["names"] = tuple(properties)
+        self.boolean(node["cond"], {**scope, **properties, "item": item}, "the condition of a filter")
+        return Type("list", item=item)
+
+    def _in(self, node: dict, scope: Scope) -> Type:
+        value = self.type(node["e"], scope)
+        items = [self.type(item, scope) for item in node["list"]]
+        for item, type_ in zip(node["list"], items):
+            self.equal(node["e"], value, item, type_)
+        node["time"] = node.get("time", False) or _is_time(value, *items)
+        return BOOLEAN
+
+    def boolean(self, node: dict, scope: Scope, what: str) -> None:
+        type_ = self.type(node, scope)
+        if not _is_open(type_) and type_.kind != "boolean":
+            self.fail(f"{what} is {type_}, not a boolean")
+
+    def _path(self, node: dict, scope: Scope) -> Type:
+        target, name = self.type(node["target"], scope), node["property"]
+        if _is_open(target):
+            return ANY
+        if target.kind != "object":
+            return self.fail(f'unknown field "{name}": {_told(node["target"])} is {target}, not an object')
+        if target.of is None:
+            return ANY
+        return target.of[name] if name in target.of else self.fail(f'unknown field "{name}" in {_told(node)}')
+
+    def list(self, node: dict, scope: Scope, what: str) -> Type:
+        """The item type of a list; what is no list is an error."""
+        type_ = self.type(node, scope)
+        if type_.kind == "list":
+            return type_.item or ANY
+        return ANY if _is_open(type_) else self.fail(f"{what} needs a list, {_told(node)} is {type_}")
+
+    def number(self, node: dict, scope: Scope) -> Type | None:
+        """An operand of arithmetic; None after an error."""
+        before = len(self.errors)
+        type_ = self.type(node, scope)
+        if type_.kind == "number":
+            return type_
+        if _is_open(type_):
+            return Type("number") if len(self.errors) == before else None
+        if _is_name(node):
+            self.fail(f"arithmetic on the {type_.kind} field {_told(node)}")
+        else:
+            self.fail(f"arithmetic on a {type_.kind} {'literal' if node['t'] in ('str', 'bool') else 'value'}")
+        return None
+
+    def _bin(self, node: dict, scope: Scope) -> Type:
+        op, left, right = node["op"], node["l"], node["r"]
+        if op not in _ARITHMETIC:
+            a, b = self.type(left, scope), self.type(right, scope)
+            node["time"] = node.get("time", False) or _is_time(a, b)
+            if not self.equal(left, a, right, b, op):
+                return ANY
+            if op in _ORDER and {a.kind, b.kind} & {"boolean", "list", "object"}:
+                self.fail(f'"{op}" has no order between a {a.kind} and a {b.kind}')
+            return BOOLEAN
+        if right["t"] == "call" and right["fn"] == "duration":
+            return self.shifted(node, scope)
+        x, y = self.number(left, scope), self.number(right, scope)
+        if op == "/" and right["t"] == "num" and right["v"] == 0:
+            return self.fail("division by a literal zero")
+        if x is None or y is None:
+            return ANY
+        fraction = op == "/" or x.whole is False or y.whole is False
+        return Type("number", whole=False if fraction else True if x.whole and y.whole else None)
+
+    def shifted(self, node: dict, scope: Scope) -> Type:
+        value = self.type(node["l"], scope)
+        self.type(node["r"], scope)
+        if node["op"] not in ("+", "-"):
+            return self.fail("arithmetic on a duration: only a date plus or minus a duration is known")
+        if not _is_open(value) and value.time is None and not _is_literal_date(value):
+            return self.fail(f"arithmetic on a date: {_told(node['l'])} is {value} without the format date or date-time")
+        return Type("string", time=value.time)
+
+    def equal(self, left: dict, a: Type, right: dict, b: Type, op: str = "=") -> bool:
+        """Whether two values can be equal at all: the same type, a declared value, a date with a date."""
+        if _is_open(a) or _is_open(b):
+            return True
+        if "duration" in (a.kind, b.kind) or a.kind != b.kind:
+            self.fail(f"{_told(left)} is {a} and {_told(right)} is {b}, they do not compare")
+            return False
+        if a.kind == "string":
+            for one, type_, other, against in ((left, a, right, b), (right, b, left, a)):
+                if type_.time and not _is_name(one) and not against.time and not _is_literal_date(against) \
+                        and not _is_time_text(against):
+                    self.fail(f"{_told(other)} is compared with a date, but has not the format date or date-time")
+                    return False
+        if op in _ORDER:
+            return True
+        for known, value, node in ((a, b, right), (b, a, left)):
+            if known.values is not None and not known.literal and value.literal and not _holds(known.values, value.values):
+                self.fail(f"{_told(node)} is none of the declared values ({_listed(known.values)})")
+                return False
+        return True
+
+    def _call(self, node: dict, scope: Scope) -> Type:
+        fn, args, arity = node["fn"], node["args"], _ARITY[node["fn"]]
+        types = [] if fn in ("count", "sum") else [self.type(argument, scope) for argument in args]
+        if arity != len(args):
+            return self.fail(f"{fn} takes {arity} argument{'' if arity == 1 else 's'}, got {len(args)}")
+        if fn in ("today", "now"):
+            return Type("string", time="date" if fn == "today" else "date-time")
+        if fn == "duration":
+            try:
+                duration_days(args[0])
+            except FeelError as error:
+                self.fail(str(error))
+            return DURATION
+        if fn == "count":
+            self.list(args[0], scope, "count()")
+            return WHOLE
+        if fn == "sum":
+            item = self.list(args[0], scope, "sum()")
+            if not _is_open(item) and item.kind != "number":
+                self.fail(f"sum() needs a list of numbers, {_told(args[0])} is a list of {item.kind} items")
+            return Type("number", whole=item.whole)
+        if fn == "list contains":
+            if types[0].kind == "list":
+                inner = types[0].item or ANY
+                self.equal(args[0], inner, args[1], types[1])
+                node["time"] = node.get("time", False) or _is_time(inner, types[1])
+            elif not _is_open(types[0]):
+                self.fail(f"list contains() needs a list, {_told(args[0])} is {types[0]}")
+            return BOOLEAN
+        for argument, type_ in zip(args, types):
+            if not _is_open(type_) and type_.kind != "string":
+                self.fail(f"{fn}() needs a text, {_told(argument)} is {type_}")
+        if fn != "date":
+            return BOOLEAN
+        if args[0]["t"] == "str" and runtime.date(args[0]["v"]) is None:
+            self.fail(f'date("{args[0]["v"]}") is no existing day')
+        return Type("string", time="date")
+
+    def wanted(self, type_: Type, wanted: Type, node: dict) -> None:
+        if _is_open(type_) or _is_open(wanted):
+            return
+        if type_.kind != wanted.kind:
+            self.fail(f"{_told(node)} is {type_}, the field is {wanted}")
+            return
+        inner = mismatch(type_, wanted)
+        if inner is not None:
+            self.fail(f"{_told(node)} {inner}, as the field is")
+        if type_.kind == "number" and wanted.whole is True and type_.whole is False:
+            self.fail("a division or a fraction cannot fill an integer field")
+        if wanted.values is not None and type_.values is not None:
+            for value in type_.values:
+                if not _holds(wanted.values, (value,)):
+                    self.fail(f'"{value}" is none of the declared values ({_listed(wanted.values)})')
+                    return
+
+
+def _is_time_text(type_: Type) -> bool:
+    return type_.literal and re.match(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T", str((type_.values or ("",))[0])) is not None
+
+
+def _holds(known: tuple, values: tuple | None) -> bool:
+    return values is not None and any(same(one, values[0]) for one in known)
+
+
+def _listed(values: tuple) -> str:
+    return ", ".join(str(value) for value in values)
+
+
+def check(node: dict, scope: Scope, wanted: Type | str = "value") -> list[str]:
+    """The model-aware gate of 0002: every name exists, the types fit, and the result is what the place
+    asks for ("value", "predicate" or the type of a field). It also tells each filter the properties of
+    its items and each comparison whether it is one of dates, so an expression is checked before it is compiled."""
+    judged = _Check()
+    type_ = judged.type(node, scope)
+    if judged.errors:
+        return judged.errors
+    if wanted == "predicate":
+        if type_.kind not in ("boolean", "any"):
+            return [f"the rule gives {'null' if type_.kind == 'null' else type_}, not a boolean"]
+    elif isinstance(wanted, Type):
+        judged.wanted(type_, wanted, node)
+    elif type_.kind == "duration":
+        return ["a duration alone is no value"]
+    return judged.errors
+
+
+def read(source: str, scope: Scope, wanted: Type | str = "value") -> tuple[dict | None, list[str]]:
+    """Parse and check in one step: the errors are those of both."""
+    try:
+        node = parse(source)
+    except FeelError as error:
+        return None, [str(error)]
+    return node, check(node, scope, wanted)
 
 
 def duration_days(node: dict) -> int:
-    """A duration is always a literal, so its day count is computed here rather than by emitted
-    code. Weeks are days; months and years are not, since their length depends on the date."""
-    if node.get("t") != "str":
-        raise FeelError("duration() takes a string literal")
-    match = re.match(r"^P(\d+)([DW])$", node["v"])
+    """Whole days of a duration literal; months and years have no fixed length, so FEEL knows none here."""
+    match = re.fullmatch(r"P([0-9]+)([DW])", node["v"]) if node.get("t") == "str" else None
     if match is None:
-        raise FeelError(f'unsupported duration "{node["v"]}" - use P<n>D or P<n>W')
+        raise FeelError("duration() takes a literal of the form P<n>D or P<n>W")
     return int(match.group(1)) * (7 if match.group(2) == "W" else 1)
 
 
-def compile_to_python(node: dict, id_to_py: Callable[[str], str]) -> tuple[str, bool, bool]:
-    """Compile a FEEL AST to a Python expression; `id_to_py` maps a free name to its source."""
-    uses = {"today": False, "now": False}
-    depth = [0]
+_OPERATORS = {"=": "eq", "!=": "ne", "<": "lt", "<=": "le", ">": "gt", ">=": "ge",
+              "+": "add", "-": "sub", "*": "mul", "/": "div"}
+_CALLS = {"today": "today", "now": "now", "date": "date", "count": "count", "sum": "sum_",
+          "starts with": "starts_with", "ends with": "ends_with", "contains": "contains",
+          "list contains": "list_contains"}
 
-    def emit(n: dict, scope: dict, negated: bool = False) -> str:
-        t = n["t"]
-        if t == "or":
-            return f"({emit(n['l'], scope)} or {emit(n['r'], scope)})"
-        if t == "and":
-            return f"({emit(n['l'], scope)} and {emit(n['r'], scope)})"
-        if t == "not":
-            inner = n["e"]
-            if inner["t"] == "bin" and inner["op"] in _NEGATED:
-                return emit({**inner, "op": _NEGATED[inner["op"]]}, scope)
-            if inner["t"] == "in":
-                items = ", ".join(emit(item, scope) for item in inner["list"])
-                return f"({emit(inner['e'], scope)} not in [{items}])"
-            if inner["t"] == "call" and inner["fn"] in ("contains", "list contains"):
-                return emit(inner, scope, negated=True)
-            return f"(not ({emit(inner, scope)}))"
-        if t == "bin":
-            # `validUntil + duration("P14D")` is a date shift, not a sum.
-            if n["op"] in ("+", "-") and n["r"].get("fn") == "duration":
-                sign = "" if n["op"] == "+" else "-"
-                days = f"{sign}{duration_days(n['r']['args'][0])}"
-                return (
-                    f"(__import__('datetime').date.fromisoformat({emit(n['l'], scope)})"
-                    f" + __import__('datetime').timedelta(days={days})).isoformat()"
-                )
-            # FEEL yields null on a zero divisor and null in a predicate is false; nan carries
-            # that, since every comparison against nan is False - and it avoids ZeroDivisionError.
-            if n["op"] == "/":
-                return f"(float('nan') if ({emit(n['r'], scope)}) == 0 else {emit(n['l'], scope)} / {emit(n['r'], scope)})"
-            op = "==" if n["op"] == "=" else n["op"]
-            if op in _IDENTITY and (n["l"]["t"] in _SINGLETONS or n["r"]["t"] in _SINGLETONS):
-                # null equals only null and a number is never true: identity is the FEEL meaning
-                op = _IDENTITY[op]
-            return f"({emit(n['l'], scope)} {op} {emit(n['r'], scope)})"
-        if t == "in":
-            items = ", ".join(emit(item, scope) for item in n["list"])
-            return f"({emit(n['e'], scope)} in [{items}])"
-        if t == "path":
-            # an object-typed field arrives as a dict, so a property is a lookup
-            return f"({emit(n['target'], scope)} or {{}}).get({n['property']!r})"
-        if t == "quant":
-            collection = emit(n["collection"], scope)
-            predicate = emit(n["predicate"], {**scope, n["variable"]: n["variable"]})
-            builtin = "all" if n["every"] else "any"
-            return f"{builtin}({predicate} for {n['variable']} in ({collection} or []))"
-        if t == "filter":
-            depth[0] += 1
-            item = f"_item{depth[0]}"
-            # FEEL puts the item's own entries in scope inside the brackets, shadowing outer names
-            inner = {**scope, "item": item, "__item__": item}
-            condition = emit(n["cond"], inner)
-            depth[0] -= 1
-            return f"[{item} for {item} in ({emit(n['target'], scope)} or []) if {condition}]"
-        if t == "ctx":
-            entries = ", ".join(f"{key!r}: {emit(value, scope)}" for key, value in n["entries"])
-            return "{" + entries + "}"
-        if t == "id":
-            name = n["name"]
-            if name in scope:
-                return scope[name]
-            item = scope.get("__item__")
-            outer = id_to_py(name)
-            if item is not None:
-                return f"({item}.get({name!r}) if isinstance({item}, dict) and {name!r} in {item} else {outer})"
-            return outer
-        if t == "str":
-            return repr(n["v"])
-        if t == "num":
-            return repr(n["v"])
-        if t == "bool":
-            return "True" if n["v"] else "False"
-        if t == "null":
-            return "None"
-        if t == "neg":
-            return f"-({emit(n['e'], scope)})"
-        if t == "cond":
-            return f"(({emit(n['a'], scope)}) if ({emit(n['c'], scope)}) else ({emit(n['b'], scope)}))"
-        if t == "call":
-            if n["fn"] in ("today", "now"):
-                uses[n["fn"]] = True
-                return n["fn"]
-            args = [emit(a, scope) for a in n["args"]]
-            if n["fn"] == "date":
-                # an ISO-8601 date is already this family's wire form, so date() only normalises it
-                return f"__import__('datetime').date.fromisoformat({args[0]}).isoformat()"
-            if n["fn"] == "duration":
-                return str(duration_days(n["args"][0]))
-            if n["fn"] == "count":
-                return f"len({args[0]} or [])"
-            if n["fn"] == "sum":
-                return f"sum({args[0]} or [])"
-            if n["fn"] == "starts with":
-                return f"str({args[0]}).startswith(str({args[1]}))"
-            if n["fn"] == "ends with":
-                return f"str({args[0]}).endswith(str({args[1]}))"
-            member = "not in" if negated else "in"
-            if n["fn"] == "list contains":
-                return f"({args[1]} {member} ({args[0]} or []))"
-            return f"(str({args[1]}) {member} str({args[0]}))"
-        raise FeelError(f"cannot compile node {n!r}")
 
-    expr = emit(node, {})
-    return expr, uses["today"], uses["now"]
+def compile_to_python(node: dict, scope: Callable[[str], str], depth: int = 0) -> str:
+    """A FEEL expression as Python over the emitted runtime (`shared/feel.py`, imported as `feel`);
+    `scope` maps a free name to its source."""
+    def emit(n: dict) -> str:
+        return compile_to_python(n, scope, depth)
+
+    def inside(names: dict[str, str]) -> Callable[[str], str]:
+        return lambda name: names[name] if name in names else scope(name)
+
+    t = node["t"]
+    if t in ("or", "and"):
+        return f"feel.{t}_({emit(node['l'])}, {emit(node['r'])})"
+    if t == "not":
+        return f"feel.not_({emit(node['e'])})"
+    if t == "neg":
+        return f"feel.neg({emit(node['e'])})"
+    if t == "bin":
+        # `validUntil + duration("P14D")` is a date shift, not a sum.
+        if node["op"] in ("+", "-") and node["r"].get("fn") == "duration":
+            return f"feel.shift({emit(node['l'])}, {'-' if node['op'] == '-' else ''}{emit(node['r'])})"
+        return f"feel.{_OPERATORS[node['op']]}{'_time' if node.get('time') else ''}({emit(node['l'])}, {emit(node['r'])})"
+    if t == "in":
+        items = ", ".join(emit(item) for item in node["list"])
+        return f"feel.within({emit(node['e'])}, [{items}]{', feel.eq_time' if node.get('time') else ''})"
+    if t == "path":
+        return f"feel.path({emit(node['target'])}, {node['property']!r})"
+    if t == "quant":
+        # The underscore keeps a variable apart from the names and keywords of Python.
+        variable = "_" + node["variable"]
+        predicate = compile_to_python(node["predicate"], inside({node["variable"]: variable}), depth)
+        return f"feel.{'every' if node['every'] else 'some'}({emit(node['collection'])}, lambda {variable}: {predicate})"
+    if t == "filter":
+        item = f"item{depth}"
+        names = {**{name: f"feel.path({item}, {name!r})" for name in node["names"]}, "item": item}
+        return f"feel.filter_({emit(node['target'])}, lambda {item}: {compile_to_python(node['cond'], inside(names), depth + 1)})"
+    if t == "ctx":
+        return "{" + ", ".join(f"{key!r}: {emit(value)}" for key, value in node["entries"]) + "}"
+    if t == "id":
+        return scope(node["name"])
+    if t in ("str", "num", "bool"):
+        return repr(node["v"])
+    if t == "null":
+        return "None"
+    if t == "cond":
+        return f"({emit(node['a'])} if {compile_predicate(node['c'], scope, depth)} else {emit(node['b'])})"
+    if t == "call":
+        if node["fn"] == "duration":
+            return str(duration_days(node["args"][0]))
+        arguments = [emit(argument) for argument in node["args"]] + (["feel.eq_time"] if node.get("time") else [])
+        return f"feel.{_CALLS[node['fn']]}({', '.join(arguments)})"
+    raise FeelError(f"cannot compile node {node!r}")
+
+
+def compile_predicate(node: dict, scope: Callable[[str], str], depth: int = 0) -> str:
+    """A guard, an invariant or a condition: null counts as false."""
+    return f"feel.holds({compile_to_python(node, scope, depth)})"
+
+
+_NEVER_NULL = ("string", "boolean", "integer", "number", "array", "object")
+
+
+def compile_mapping(entries: Iterable[tuple[str, dict]], fields: dict[str, Field], scope: Callable[[str], str]) -> str:
+    """The data of a command as a dict: a null for an optional field that has a type leaves the field out."""
+    out = []
+    for name, node in entries:
+        field, value = fields.get(name), compile_to_python(node, scope)
+        optional = field is not None and not field.required and field.json_type in _NEVER_NULL
+        out.append(f"**feel.given({name!r}, {value})" if optional else f"{name!r}: {value}")
+    return "{" + ", ".join(out) + "}"

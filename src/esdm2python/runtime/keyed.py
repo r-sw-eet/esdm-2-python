@@ -3,94 +3,59 @@ its events stream by stream, up to IN_FLIGHT streams at once, so one command rou
 event no longer caps how fast it follows the writes. The events of one key still run in feed order.
 
 The cursor only moves over the gap-free prefix of handled events and is saved once per round
-trip, not per event. When one stream halts, the cursor stops before that event, no new event
-starts, and a restart after a fix delivers the handled events after it again (at least once).
+trip, not per event. When one stream halts, the cursor stops before that event and nothing starts
+or is tried again; after the repair the events behind the cursor come again (at least once).
 """
 
 from __future__ import annotations
 
-import functools
+import logging
 import threading
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
-from .subscriptions import error_text, stop_signal
+from .subscriptions import describe, stop_signal
+
+log = logging.getLogger("subscriptions")
 
 IN_FLIGHT = 16
+# no further event is taken in once the payloads in the window reach this: waiting events stay in memory
+WINDOW_BYTES = 67_108_864
 WINDOW = 1024  # taken-in events behind an unfinished one at most: bounds what a crash hands over again
 SAVE_EVERY_MS = 100  # the cursor is written at most this often, and at the latest after it
 SKIP = object()  # the key of an event the reaction does not read: it only moves the cursor
 
 
-def apply(items: list, handle, pool: ThreadPoolExecutor, in_flight: int = IN_FLIGHT):
-    """Run a batch of (position, key, item) stream by stream; `handle(item)` is False once its
-    subscription halted on it. Returns the position of the first halted event, or None."""
-    streams: dict = {}
-    for position, key, item in items:
-        streams.setdefault(key, []).append((position, item))
-    queue = deque(streams.values())
-    guard = threading.Lock()
-    stop: list = []
-
-    def worker() -> None:
-        while True:
-            with guard:
-                if not queue:
-                    return
-                stream = queue.popleft()
-            for position, item in stream:
-                if not _handled(functools.partial(handle, item)):
-                    with guard:
-                        stop.append(position)
-                    break
-
-    for future in [pool.submit(worker) for _ in range(min(in_flight, len(queue)))]:
-        future.result()
-    return min(stop) if stop else None
-
-
-def _handled(handle) -> bool:
-    """The handle runs the failure rule; anything past it closes the event as halted, only the
-    app's own shutdown ends the lane."""
-    try:
-        return bool(handle())
-    except BaseException as error:
-        if stop_signal(error):
-            raise
-        return False
-
-
-def reached(positions: list[int], stop: int | None, end: int) -> int | None:
-    """Where the cursor may move after a batch: `end` when nothing halted, else the last
-    position before the first halted event (None when that is the first one)."""
-    if stop is None:
-        return end
-    before = [p for p in positions if p < stop]
-    return max(before) if before else None
-
-
 @dataclass(frozen=True, eq=False)
 class Ticket:
-    """One event a subscription took in: its feed position and its lane key."""
+    """One event a subscription took in: its feed position, its hash in the store and the size of its payload."""
 
     position: int
-    key: object = None
+    hash: str | None = None
+    bytes: int = 0
 
 
 class Window:
     """The positions a subscription has taken in, in feed order: the cursor may move only over
     the gap-free prefix of the handled ones."""
 
-    def __init__(self) -> None:
+    def __init__(self, start: int | None = None, last: dict | None = None) -> None:
         self.pending: deque[Ticket] = deque()  # in feed order
         self.finished: set[Ticket] = set()
-        self.reached: int | None = None
+        self.held = 0  # payload bytes from the oldest open event on
+        self.reached = start
+        self.last = last  # {id, hash} of the newest event of the prefix whose hash is known
 
-    def admit(self, position: int, key=None) -> Ticket:
-        ticket = Ticket(position, key)
+    @property
+    def full(self) -> bool:
+        return len(self.pending) > WINDOW or self.held >= WINDOW_BYTES
+
+    def admit(self, position: int, hash: str | None = None, bytes: int = 0) -> Ticket:
+        ticket = Ticket(position, hash, bytes)
         self.pending.append(ticket)
+        self.held += bytes
         return ticket
 
     def done(self, ticket: Ticket) -> int | None:
@@ -98,8 +63,12 @@ class Window:
         self.finished.add(ticket)
         before = self.reached
         while self.pending and self.pending[0] in self.finished:
-            self.finished.discard(self.pending[0])
-            self.reached = self.pending.popleft().position
+            first = self.pending.popleft()
+            self.finished.discard(first)
+            self.held -= first.bytes
+            self.reached = first.position
+            if first.hash is not None:
+                self.last = {"id": str(first.position), "hash": first.hash}
         return self.reached if self.reached != before else None
 
 
@@ -121,86 +90,97 @@ class Lanes:
 
 
 class Runner:
-    """The streaming form for an observer that delivers one event at a time: `submit` returns at
-    once unless IN_FLIGHT events are open, and False once the subscription halted."""
+    """One run of a subscription, from its start to its halt or the stop of the worker: `submit` returns at
+    once unless IN_FLIGHT keys are in work or the window is full, and False once the run ended. `handle`
+    runs the failure rule and answers whether the event is done; what it raises ends the run as `broken`."""
 
-    def __init__(self, save, pool: ThreadPoolExecutor, in_flight: int = IN_FLIGHT) -> None:
+    def __init__(self, save, pool: ThreadPoolExecutor, in_flight: int = IN_FLIGHT, start: int | None = None,
+                 last: dict | None = None, skipped=(), on_end=lambda: None) -> None:
         self.save = save
         self.pool = pool
         self.in_flight = in_flight
+        self.on_end = on_end
         self.cv = threading.Condition()
-        self.open = 0
-        self.halted = False
-        self.halted_at: int | None = None  # the oldest position that halted
-        self.window = Window()
+        self.ended = False
+        self.broken: BaseException | None = None
+        self.window = Window(start, last)
+        self.skipped = set(skipped)  # the events `ops skip` named that the saved cursor has not passed
         self.lanes = Lanes(pool, self._drain)
-        self.saved: int | None = None
+        self.saved: int | None = start
         self.saving = False
         self.last_save = 0.0
         self.flush_armed = False
-
-    def _full(self) -> bool:
-        return len(self.window.pending) >= WINDOW and not self.halted
-
-    def skip(self, position: int, wait: bool = True) -> bool | None:
-        """An event the reaction does not read: no thread, no handle, the cursor passes it. Without
-        `wait`, None while the window is full."""
-        with self.cv:
-            while self._full():
-                if not wait:
-                    return None
-                self.cv.wait()
-            if self.halted:
-                return False
-            self.window.done(self.window.admit(position))
-        self._save_later()
-        return True
 
     @property
     def reached(self) -> int | None:
         return self.window.reached
 
-    def offer(self, position: int, key, handle) -> bool | None:
-        """`submit` without waiting: None while IN_FLIGHT events are open or the window is full, so an async feed
-        hops to a thread only then, not once per event."""
+    def end(self) -> None:
+        """Nothing starts any more: the events not handled yet stay behind the cursor."""
         with self.cv:
-            if (self.open >= self.in_flight and not self.halted) or self._full():
-                return None
-        return self.submit(position, key, handle)
+            first, self.ended = not self.ended, True
+            self.cv.notify_all()
+        if first:
+            self.on_end()
 
-    def submit(self, position: int, key, handle) -> bool:
+    def _room(self, key) -> bool:
+        busy = key is not SKIP and key not in self.lanes.streams and len(self.lanes.streams) >= self.in_flight
+        return self.ended or not (busy or self.window.full)
+
+    def skip(self, position: int, hash: str | None = None, bytes: int = 0, wait: bool = True) -> bool | None:
+        """An event the subscription has nothing to do for: no thread, no handle, the cursor passes it.
+        Without `wait`, None while the window is full."""
         with self.cv:
-            while (self.open >= self.in_flight and not self.halted) or self._full():
+            while not self._room(SKIP):
+                if not wait:
+                    return None
                 self.cv.wait()
-            if self.halted:
+            if self.ended:
                 return False
-            self.open += 1
-            self.lanes.queue(key, (self.window.admit(position, key), handle))
+            self.window.done(self.window.admit(position, hash, bytes))
+        self._save_later()
+        return True
+
+    def submit(self, position: int, key, handle, hash: str | None = None, bytes: int = 0,
+               wait: bool = True) -> bool | None:
+        """Without `wait`, None while there is no room, so an async feed hops to a thread only then."""
+        with self.cv:
+            while not self._room(key):
+                if not wait:
+                    return None
+                self.cv.wait()
+            if self.ended:
+                return False
+            self.lanes.queue(key, (self.window.admit(position, hash, bytes), handle))
         return True
 
     def _drain(self, key) -> None:
         while True:
             with self.cv:
                 stream = self.lanes.streams[key]
-                if not stream:
+                if not stream or self.ended:
                     del self.lanes.streams[key]
-                    self.cv.notify_all()  # drain waits for the lanes to close, not only for open events
+                    self.cv.notify_all()
                     return
-                entry, handle = stream[0]
-                # an older event of another lane still runs: it does not pass the halted one
-                skip = self.halted and entry.position > self.halted_at
-            ok = False if skip else _handled(handle)
+                ticket, handle = stream[0]
+            done = self._handled(handle)
             with self.cv:
                 stream.popleft()
-                self.open -= 1
-                if ok:
-                    self.window.done(entry)
-                else:
-                    self.halted = True
-                    self.halted_at = entry.position if self.halted_at is None else min(self.halted_at, entry.position)
+                if done:
+                    self.window.done(ticket)
                 self.cv.notify_all()
-            if ok:
+            if done:
                 self._save()
+            else:
+                self.end()
+
+    def _handled(self, handle) -> bool:
+        try:
+            return bool(handle())
+        except BaseException as error:
+            if not stop_signal(error):
+                self.broken = error
+            return False
 
     def _save_later(self) -> None:
         with self.cv:
@@ -229,15 +209,17 @@ class Runner:
         try:
             while True:
                 with self.cv:
-                    target = self.reached
+                    target, last = self.reached, self.window.last
                     if target is None or (self.saved is not None and target <= self.saved):
                         return
-                self.save(target)
+                    passed = [event for event in self.skipped if int(event) <= target]
+                self.save(target, last, passed)
                 with self.cv:
                     self.saved = target
+                    self.skipped.difference_update(passed)
                     self.last_save = time.monotonic()
         except Exception as error:  # the next handled event saves it
-            print(f"keyed subscription: cursor not saved ({error_text(error)})", flush=True)
+            log.warning("subscription cursor not saved (%s)", describe(error))
         finally:
             with self.cv:
                 self.saving = False
@@ -246,11 +228,12 @@ class Runner:
             if behind:  # moved while this round wrote: the timer writes the rest
                 self._save_later()
 
-    def drain(self) -> None:
-        """Wait until every open event settled and the cursor is saved: before the feed is read again."""
+    def drain(self, until: float | None = None) -> None:
+        """Wait until every running event settled, at most `until` (a monotonic time), and save the cursor
+        over what is done."""
         with self.cv:
-            while self.open or self.lanes.streams:
-                self.cv.wait()
+            while self.lanes.streams and (until is None or time.monotonic() < until):
+                self.cv.wait(None if until is None else max(0.0, until - time.monotonic()))
         self._save(force=True)
         with self.cv:
             while self.saving:

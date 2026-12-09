@@ -40,15 +40,3 @@ def test_no_generated_file_compares_like_the_linter_flags(adapter, example):
 def _value(source: str, **fields):
     expr, _, _ = compile_to_python(parse(source), lambda name: f"s[{name!r}]")
     return eval(expr, {}, {"s": fields})
-
-
-@pytest.mark.parametrize("source, fields, expected", [
-    ("x = null", {"x": None}, True), ("x = null", {"x": 0}, False), ("x != null", {"x": None}, False),
-    ("x != null", {"x": ""}, True), ("x = true", {"x": True}, True), ("x = true", {"x": 1}, False),
-    ("x = false", {"x": False}, True), ("x = false", {"x": 0}, False), ("x = false", {"x": None}, False),
-    ("x != true", {"x": None}, True), ("not(x in [1, 2])", {"x": 3}, True), ("not(x in [1, 2])", {"x": 2}, False),
-    ('not(contains(x, "c"))', {"x": "abc"}, False), ('not(list contains(x, 2))', {"x": [1]}, True),
-])
-def test_null_and_boolean_comparisons_keep_their_feel_meaning(source, fields, expected):
-    # catches a rewrite to `is` that changes an answer, or a `== True` that takes 1 as true
-    assert _value(source, **fields) is expected

@@ -79,39 +79,40 @@ def queries(model: Model) -> str | None:
     if not blocks:
         return None
     return _file("Query parameters and search (proposals 0008, 0009) over the generated specs.",
-                 ["from shared.query import run", *blocks])
+                 [*(["from shared import feel"] if any("feel." in b for b in blocks) else []), "from shared.query import run", *blocks])
+
+
+def _sample(field) -> object:
+    """A value of the field's type: a key compares values of one type only."""
+    if field.json_type in ("integer", "number"):
+        return 7
+    return True if field.json_type == "boolean" else f"v-{field.name}"
 
 
 def boundaries(model: Model) -> str | None:
     lines: list[str] = []
-    for index, boundary in enumerate(b0007.active(model)):
-        for consult in boundary.consults:
-            aggregate = model.aggregate(consult.bounded_context, consult.aggregate)
-            event = aggregate.event(consult.event) if aggregate else None
-            if event is None:
+    for found in b0007.plans(model):
+        for event, conjuncts in found.consults:
+            # the keys only a bound command fills belong to no event
+            compared = [c for c in conjuncts[0] if c.key is not None]
+            keys = {k.name for k in found.boundary.keys if k.source != "static"}
+            if keys - {c.key for c in compared}:
                 continue
-            data = {f.name: f"v-{f.name}" for f in event.data}
-            name = snake(f"{boundary.name}-{consult.event}")
+            data = {f.name: _sample(f) for f in event.data} | {c.field: c.literal for c in conjuncts[0] if c.key is None}
+            data |= {c.field: k.value for c in compared for k in found.boundary.keys if k.name == c.key and k.source == "static"}
             lines += [
                 "",
                 "",
-                f"def test_{name}_is_planned_by_its_keys():",
+                f"def test_{snake(f'{found.name}-{event.name}')}_is_planned_by_its_keys():",
                 "    # catches a write that touches no instance, so the invariant would never run",
-                f"    planned = boundaries.plan([({consult.event!r}, {data!r})])",
-                f"    mine = [keys for boundary, keys in planned if boundary is boundaries.BOUNDARIES[{index}]]",
-                "    assert mine and all(str(value).startswith('v-') for value in mine[0].values())",
-                "",
-                "",
-                f"def test_{name}_selector_refuses_a_quote():",
-                "    # catches a key spliced into EventQL unquoted",
-                f"    keys = boundaries.plan([({consult.event!r}, {data!r})])[0][1]",
-                "    with pytest.raises(ValueError):",
-                f"        boundaries.selector(boundaries.BOUNDARIES[{index}], {{k: \"x' OR '\" for k in keys}})",
+                f"    planned = boundaries.plan([({event.type!r}, {data!r})])",
+                f"    mine = [found for found in planned if found.boundary.name == {found.name!r}]",
+                f"    assert mine and boundaries.belongs(mine[0], ({event.type!r}, {data!r}))",
             ]
     if not lines:
         return None
-    return _file("Dynamic consistency boundaries (proposal 0007): the compiled selectors.",
-                 ["import pytest", "", "from shared import boundaries", *lines])
+    return _file("Dynamic consistency boundaries (proposal 0007): the instances an event belongs to.",
+                 ["from shared import boundaries", *lines])
 
 
 def process_managers(model: Model) -> str | None:
@@ -126,49 +127,31 @@ def process_managers(model: Model) -> str | None:
             "",
             f"def test_{name}_starts_once_per_position():",
             "    # catches a redelivered start event creating or changing the instance a second time",
-            f"    definition, store = DEFINITIONS[{index}], Store()",
-            f"    event = {{'position': 7, 'name': {start.event!r}, 'data': {{{pm.correlation_field!r}: 'k1'}}, 'time': NOW}}",
-            "    pm_engine.on_event(definition, store, event)",
-            "    first = dict(store.rows['k1'])",
-            "    pm_engine.on_event(definition, store, event)",
-            "    assert store.rows['k1'] == first and first['position'] == 7",
+            f"    definition = DEFINITIONS[{index}]",
+            f"    event = fed(definition.starts[0], 7, {{{pm.correlation_field!r}: 'k1'}})",
+            "    first = process_manager.on_event(definition, None, event)",
+            "    assert first.record['_id'] == 'k1' and first.record['position'] == 7",
+            "    assert process_manager.on_event(definition, first.record, event) is None",
             "",
             "",
             f"def test_{name}_ignores_an_event_without_a_live_instance():",
             "    # catches a non-start event creating an instance",
-            f"    definition, store = DEFINITIONS[{index}], Store()",
+            f"    definition = DEFINITIONS[{index}]",
             "    others = [e for e in definition.feed if e not in definition.starts]",
             "    for position, other in enumerate(others, 1):",
-            f"        pm_engine.on_event(definition, store, {{'position': position, 'name': other, "
-            f"'data': {{{pm.correlation_field!r}: 'k2'}}, 'time': NOW}})",
-            "    assert store.rows == {}",
+            f"        event = fed(other, position, {{{pm.correlation_field!r}: 'k2'}})",
+            "        assert process_manager.on_event(definition, None, event) is None",
         ]
     if not lines:
         return None
     return _file("Process managers (proposal 0006): the generated definitions on the engine.", [
-        "import datetime as dt",
-        "",
         "from process_managers import DEFINITIONS",
-        "from shared import pm_engine",
-        "",
-        "NOW = dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc)",
+        "from shared import process_manager",
         "",
         "",
-        "class Store(pm_engine.RecordWrites):",
-        "    def __init__(self):",
-        "        self.rows = {}",
-        "",
-        "    def load(self, key):",
-        "        return dict(self.rows[key]) if key in self.rows else None",
-        "",
-        "    def save(self, record):",
-        "        self.rows[record['_id']] = record",
-        "",
-        "    def live(self):",
-        "        return [dict(r) for r in self.rows.values() if not r['retired']]",
-        "",
-        "    def with_outbox(self):",
-        "        return [dict(r) for r in self.rows.values() if r['outbox']]",
+        "def fed(type_, position, data):",
+        "    return {'id': str(position), 'position': position, 'type': type_, 'data': data,",
+        "            'time': '2026-01-01T00:00:00.000Z'}",
         *lines,
     ])
 
@@ -184,44 +167,40 @@ def external(model: Model) -> str | None:
         "",
         "from shared import external",
     ]
-    for system, doc in model.inbound.items():
-        for route_name, route in (doc.get("routes") or {}).items():
-            token = route.get("token") or {}
-            name = snake(route_name)
-            if token.get("kind") == "hmac":
-                lines += [
-                    "",
-                    "",
-                    f"def test_{name}_checks_the_signature(monkeypatch):",
-                    "    # catches a route that accepts an unsigned or wrongly signed call",
-                    f"    monkeypatch.setenv({token.get('env')!r}, 'test-secret')",
-                    "    raw = b'{}'",
-                    "    good = hmac.new(b'test-secret', raw, hashlib.sha256).hexdigest()",
-                    f"    assert external.signature_ok('hmac', {token.get('env')!r}, good, raw)",
-                    f"    assert not external.signature_ok('hmac', {token.get('env')!r}, None, raw)",
-                    f"    assert not external.signature_ok('hmac', {token.get('env')!r}, good, raw + b' ')",
-                ]
+    found = x0010.plan(model)[0]
+    for route in found.routes:
+        name, env = snake(route.name), route.token["env"]
+        if route.token["kind"] == "hmac":
             lines += [
                 "",
                 "",
-                f"def test_{name}_maps_only_the_command_fields():",
-                "    # catches the request body passed through unmapped",
-                f"    route = next(r for r in external.ROUTES if r['name'] == {route_name!r})",
-                "    assert 'not-a-field' not in route['payload']({'not-a-field': 1})",
+                f"def test_{name}_checks_the_signature(monkeypatch):",
+                "    # catches a route that accepts an unsigned or wrongly signed call",
+                f"    monkeypatch.setenv({env!r}, 'test-secret')",
+                "    raw = b'{}'",
+                "    good = hmac.new(b'test-secret', raw, hashlib.sha256).hexdigest()",
+                f"    assert external.signature_ok('hmac', {env!r}, good, raw)",
+                f"    assert not external.signature_ok('hmac', {env!r}, None, raw)",
+                f"    assert not external.signature_ok('hmac', {env!r}, good, raw + b' ')",
             ]
-    for system in model.external_systems:
-        calls = (model.outbound.get(system.name) or {}).get("calls") or {}
-        routes = {r.get("capability") for r in ((model.inbound.get(system.name) or {}).get("routes") or {}).values()}
-        for capability in system.capabilities:
-            if capability in calls or capability in routes:
-                continue
+        lines += [
+            "",
+            "",
+            f"def test_{name}_maps_only_the_command_fields():",
+            "    # catches the request body passed through unmapped",
+            f"    route = next(r for r in external.ROUTES if r['name'] == {route.name!r})",
+            "    assert 'not-a-field' not in route['payload']({'not-a-field': 1})",
+        ]
+    for system in found.systems:
+        for capability in system.stubs:
+            function = x0010.call_name(found, system.name, capability)
             lines += [
                 "",
                 "",
-                f"def test_{snake(capability)}_is_a_throwing_stub():",
+                f"def test_{function}_is_a_throwing_stub():",
                 "    # catches an unwired capability that silently does nothing (0010 W1)",
                 "    with pytest.raises(external.NotWired):",
-                f"        external.{snake(capability)}()",
+                f"        external.{function}()",
             ]
     if not any("pytest." in line for line in lines):
         lines = [line for line in lines if line != "import pytest"]

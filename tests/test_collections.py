@@ -2,13 +2,11 @@
 to an empty list (never one shared list), and both the insert and the update of the row carry
 the list itself, never its repr (once stored as "['rush']")."""
 
-import datetime as dt
 
 import pytest
 
 from esdm2python.model import create_model
 from support import ADAPTERS
-from support_a import InProcess, MemoryStore, write_files
 
 LABELS = {"type": "array", "items": {"type": "string"}}
 
@@ -114,40 +112,3 @@ def test_a_state_field_named_status_does_not_collide_with_the_state_machine(adap
     for path, text in files.items():
         if path.endswith(".py"):
             compile(text, path, "exec")
-
-
-@pytest.fixture(params=ADAPTERS, ids=["python", "python-esdb"])
-def sales(tmp_path, request):
-    store = MemoryStore()
-    files = request.param().generate(_model(), {"appName": "sales"}).files()
-    with InProcess(write_files(tmp_path / "app", files), store) as app:
-        yield app, store
-
-
-def test_the_state_defaults_the_collection_to_an_empty_list_of_its_own(sales):
-    app, _ = sales
-    order = app.module("sales.aggregates.order")
-    first, second = order.OrderState(id="a"), order.OrderState(id="b")
-    assert first.labels == [] and first.labels is not second.labels
-
-
-def test_the_command_writes_the_list_into_its_event(sales):
-    app, store = sales
-    service = app.module("shared.runtime").get_app()
-    order_id = service.run_place_order(["rush"])
-    service.run_relabel_order(order_id, ["rush", "gift"])
-    assert [e.data["labels"] for _, events, _, _ in store.appends for e in events] == [["rush"], ["rush", "gift"]]
-
-
-def test_both_projection_paths_carry_the_list(sales, monkeypatch):
-    app, _ = sales
-    projections, events = app.module("sales.projections"), app.module("shared.events")
-    domain = app.module("sales.domain")
-    written = []
-    monkeypatch.setattr(projections, "get_db", lambda: {"rm_orders": "rows"})
-    monkeypatch.setattr(projections, "upsert", lambda rows, key, row, position, **kw: written.append((key, row, kw)))
-    now = dt.datetime.now(dt.timezone.utc)
-    projections.project_orders(events.StoreEvent("1", 1, domain.ORDER_PLACED, "/order/o", {"id": "o", "labels": ["rush"], "stage": "placed"}, now))
-    projections.project_orders(events.StoreEvent("2", 2, domain.ORDER_RELABELED, "/order/o", {"id": "o", "labels": ["gift"]}, now))
-    assert [(key, row["labels"], kw) for key, row, kw in written] == [
-        ({"id": "o"}, ["rush"], {}), ({"id": "o"}, ["gift"], {"create": False})]

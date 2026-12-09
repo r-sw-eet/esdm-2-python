@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 
-from .feel import FeelError, parse as parse_feel, validate as validate_feel
+from .feel import FeelError, Scope, check as check_feel, parse as parse_feel
 
 _KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -40,12 +40,10 @@ def parse(source: str) -> dict[str, dict]:
     return entries
 
 
-def validate(mapping: dict[str, dict], allowed_fields: set[str], field_types: dict[str, str] | None = None) -> list[str]:
-    """Binding and type errors for every value expression, prefixed with the key they came from."""
-    errors: list[str] = []
-    for key, value in mapping.items():
-        errors.extend(f"{key}: {error}" for error in validate_feel(value, allowed_fields, field_types))
-    return errors
+def check(mapping: dict[str, dict], scope: Scope, target: Scope | None = None) -> list[str]:
+    """The errors of every value expression, prefixed with the key they came from; `target` has the field types."""
+    return [f"{key}: {error}" for key, value in mapping.items()
+            for error in check_feel(value, scope, (target or {}).get(key, "value"))]
 
 
 def _split_top_level(body: str) -> list[str]:

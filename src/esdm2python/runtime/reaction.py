@@ -44,7 +44,20 @@ def uuid7() -> UUID:
     return UUID(int=value & ~(0x3 << 62) | 0x2 << 62)
 
 
+_CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+
+def ulid() -> str:
+    """A correlation id of the app's own: 48-bit Unix milliseconds and 80 random bits, as 26 characters."""
+    value = (time.time_ns() // 1_000_000) << 80 | int.from_bytes(os.urandom(10))
+    return "".join(_CROCKFORD[value >> shift & 31] for shift in range(125, -5, -5))
+
+
+def minted_from(cause: str) -> str:
+    return str(uuid5(NAMESPACE_URL, cause))
+
+
 def minted_id() -> str:
     """A minted identity: UUIDv7 for a request, UUIDv5 of the reaction's cause for its command."""
     current = _CAUSE.get()
-    return str(uuid7() if current is None else uuid5(NAMESPACE_URL, current))
+    return str(uuid7()) if current is None else minted_from(current)

@@ -13,7 +13,23 @@ authors = [{ name = "Ralf Süss" }]
 dependencies = ["PyYAML>=6.0"]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0"]
+# the tests run the generated apps, so they need what those need
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.17",
+    "mypy>=1.14",
+    "types-PyYAML",
+    "Django>=4.2,<5.2",
+    "pymongo>=4.6,<5",
+    "psycopg[binary]>=3.2,<4",
+    "eventsourcingdb>=2.3.2,<3",
+    "cryptography>=44",
+    "gunicorn>=23,<28",
+    "granian>=2",
+    "opentelemetry-api>=1.39,<2",
+    "opentelemetry-sdk>=1.39,<2",
+    "opentelemetry-exporter-otlp-proto-http>=1.39,<2",
+]
 
 [project.scripts]
 esdm2python = "esdm2python.cli:main"
@@ -26,4 +42,15 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src"]
+pythonpath = ["src", "scripts"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]
+
+[tool.mypy]
+files = ["src/esdm2python"]
+
+# the package of an emitted app, which only the verbatim copies under runtime/ import
+[[tool.mypy.overrides]]
+module = "shared.*"
+ignore_missing_imports = true

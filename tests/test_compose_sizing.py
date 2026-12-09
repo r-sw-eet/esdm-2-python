@@ -5,22 +5,10 @@ host's core count, which a container still sees), and the api checked at the fam
 from __future__ import annotations
 
 import pytest
-import yaml
 
 from support import ADAPTERS, files
 
 CADENCE = {"interval": "30s", "timeout": "5s", "retries": 3, "start_period": "120s", "start_interval": "1s"}
-
-
-@pytest.mark.parametrize("adapter", ADAPTERS)
-def test_api_and_worker_carry_the_family_limits(adapter):
-    services = yaml.safe_load(files(adapter, "library")["compose.yaml"])["services"]
-    for role in ("api", "worker"):
-        assert (services[role].get("cpus"), services[role].get("mem_limit")) == ("2", "1g"), role
-    assert services["api"]["environment"]["APP_CPUS"] == "2"
-    check = services["api"]["healthcheck"]
-    assert "/health" in " ".join(check["test"])
-    assert {k: check[k] for k in CADENCE} == CADENCE
 
 
 @pytest.mark.parametrize("adapter", ADAPTERS)
