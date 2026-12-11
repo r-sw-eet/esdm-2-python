@@ -1615,7 +1615,7 @@ def guard(instances: list, judge) -> Unchanged:
 
 POSTGRES = {
     "name": "django-eventsourcing-postgres",
-    "slug": "python",
+    "slug": "python-postgres",
     "module_store": "postgresql",
     "kind": "PostgreSQL",
     "description": "Django + PostgreSQL event store + MongoDB read models (CQRS, event-sourced, api and worker roles).",

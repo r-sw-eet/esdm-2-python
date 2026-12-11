@@ -20,7 +20,7 @@ from esdm2python.external import env_names
 TESTS = Path(__file__).resolve().parent
 VECTORS = TESTS / "family" / "vectors"
 EXAMPLES = (TESTS / "family" / "examples", TESTS.parent / "examples")
-ESDB, POSTGRES = "python-esdb", "python"
+ESDB, POSTGRES = "python-esdb", "python-postgres"
 BOTH = (ESDB, POSTGRES)
 ADAPTERS = {ESDB: DjangoEventSourcingDbAdapter, POSTGRES: DjangoEventSourcingAdapter}
 FULL = os.environ.get("ESDM_TEST_TIER") == "full"

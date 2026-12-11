@@ -210,6 +210,21 @@ def test_targets_json_lists_every_target_with_name_description_and_slug(tmp_path
         assert done.returncode == 0, done.stdout + done.stderr
 
 
+# blueprint-test: R7-19.slug-names-the-store
+def test_every_slug_names_its_generator_and_its_store(tmp_path):
+    listed = esdm2python_cli("targets", "--json")
+    assert listed.returncode == 0
+    targets = json.loads(listed.stdout)
+    short = {"eventsourcingdb": "esdb", "postgresql": "postgres"}
+    app = example_dir(tmp_path / "todo", "todo")
+    for target in targets:
+        done = esdm2python_cli("generate", str(app), "--target", target["slug"], "--skip-lint")
+        assert done.returncode == 0, done.stdout + done.stderr
+        modules = json.loads((app / "generated" / target["slug"] / "modules.json").read_text())
+        assert target["slug"] == f"python-{short[modules['eventStore']]}" == modules["target"]
+    assert sorted(t["slug"] for t in targets) == ["python-esdb", "python-postgres"]
+
+
 def refused(tmp_path: Path, edit: dict, *flags: str) -> str:
     """What the generator says when it refuses a model; it wrote nothing."""
     app, out = example_dir(tmp_path / "app", "todo", [edit]), tmp_path / "out"

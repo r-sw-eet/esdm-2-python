@@ -102,10 +102,11 @@ def _generate(args: argparse.Namespace) -> int:
     target = args.target or config.get("target") or registry.all()[0].name()
     model_dir = app_dir / (args.model or config.get("model") or "model")
     out_dir = Path(args.out) if args.out else app_dir / (config.get("out") or "generated")
-    if target not in {known.name() for known in registry.all()}:
+    by_key = {key: known for known in registry.all() for key in (known.name(), known.slug())}
+    if target not in by_key:
         print(f"unknown target {target!r}; known: {', '.join(known.name() for known in registry.all())}", file=sys.stderr)
         return 1
-    adapter = registry.get(target)
+    adapter = by_key[target]
 
     # --skip-lint skips only the external esdm lint; the generator's own gates below always run
     if not args.skip_lint and not _lint(model_dir, strict):
@@ -158,7 +159,7 @@ def main(argv: list[str] | None = None) -> int:
 
     gen = sub.add_parser("generate", help="generate an app from an ESDM model")
     gen.add_argument("app_dir", help="app directory containing esdmgen.yaml and model/")
-    gen.add_argument("-t", "--target", help="adapter target id")
+    gen.add_argument("-t", "--target", help="adapter target name or slug")
     gen.add_argument("-m", "--model", help="model subdirectory (default: model)")
     gen.add_argument("-o", "--out", help="output directory (default: <app-dir>/generated)")
     gen.add_argument("--strict", action="store_true", help="treat model lint warnings as errors")

@@ -157,6 +157,6 @@ def test_an_answer_with_another_json_text_is_a_divergence(golden, got):
     def seen(text: str) -> list[dict]:
         return [{"kind": "checkpoint", "key": "GET x#y", "status": 200, "body": json.loads(f'{{"amount": {text}}}')}]
 
-    found = conformance_c4.compare(seen(golden), seen(got), [], "python")
+    found = conformance_c4.compare(seen(golden), seen(got), [], "python-postgres")
     assert found == {"passed": False, "divergences": [
         {"record": "GET x#y", "field": "body.amount", "golden": golden, "got": got, "masked": False}]}

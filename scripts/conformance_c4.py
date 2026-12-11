@@ -34,7 +34,7 @@ EXT = Path(os.environ.get("C4_DIR") or WS / "esdm-extensions" / "conformance")
 WORK = REPO / ".c4work"
 
 TARGETS = {
-    "python": {"target": "django-eventsourcing-postgres", "slug": "python", "port": 18130, "mock": 18134},
+    "python-postgres": {"target": "django-eventsourcing-postgres", "slug": "python-postgres", "port": 18130, "mock": 18134},
     "python-esdb": {"target": "django-eventsourcingdb", "slug": "python-esdb", "port": 18131, "mock": 18135},
 }
 WEBHOOK_SECRET = "c4-webhook-secret"

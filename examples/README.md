@@ -21,7 +21,7 @@ the same apps in `../esdm-extensions/examples` and in the sibling codegens.
 | `trials` | a trial account with a deadline: a process manager (proposal 0006) |
 | `external-systems` | outbound calls and inbound routes with their wiring (proposal 0010) |
 
-Generate an app into its own **gitignored** `generated/` subdir - `python/` for the
+Generate an app into its own **gitignored** `generated/` subdir - `python-postgres/` for the
 PostgreSQL target, `python-esdb/` for EventSourcingDB:
 
 ```sh

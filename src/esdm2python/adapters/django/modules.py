@@ -15,7 +15,7 @@ from ...model import Model, known
 from ...names import snake
 
 FORMAT = "esdm-extensions.io/modules/v1"
-BLUEPRINT = "0.3.0"
+BLUEPRINT = "0.3.1"
 
 # neutral function names per fixed module, with the concern that makes them required (1001 5.2)
 FUNCTIONS: dict[str, dict[str, str]] = {
