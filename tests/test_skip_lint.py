@@ -42,4 +42,4 @@ def test_skip_lint_skips_only_the_external_lint(tmp_path):
     model.write_text(broken)
     shutil.rmtree(app / "out")
     done = _generate(app, esdm, "--skip-lint")
-    assert done.returncode != 0 and not (app / "out" / "python").exists(), done.stdout + done.stderr
+    assert done.returncode != 0 and not (app / "out" / "python-postgres").exists(), done.stdout + done.stderr

@@ -29,7 +29,7 @@ def _flagged(source: str) -> list[str]:
 
 
 @pytest.mark.parametrize("example", sorted(p.name for p in EXAMPLES.iterdir() if (p / "model").is_dir()))
-@pytest.mark.parametrize("adapter", ADAPTERS, ids=["python", "python-esdb"])
+@pytest.mark.parametrize("adapter", ADAPTERS, ids=["python-postgres", "python-esdb"])
 def test_no_generated_file_compares_like_the_linter_flags(adapter, example):
     # catches FEEL rules and guards emitted as `x == None`, `x == True` or `not (a in b)`
     flagged = {path: hits for path, text in files(adapter, example).items() if path.endswith(".py")

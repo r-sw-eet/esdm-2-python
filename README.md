@@ -6,10 +6,10 @@ written as an [ESDM](https://www.esdm.io/) model (Event-Sourced Domain Modeling 
 describing an event-sourced domain) — into a **real, runnable application**. It emits **Django** apps that implement the model with **CQRS**, an
 **event-driven read side** and **event sourcing**, in one of two flavors:
 
-| Target                          | Slug          | Event store                                                                               | Everything else |
-|---------------------------------|---------------|-------------------------------------------------------------------------------------------|-----------------|
-| `django-eventsourcing-postgres` | `python`      | PostgreSQL: one `eventstore` table, hash-chained                                          | MongoDB         |
-| `django-eventsourcingdb`        | `python-esdb` | [EventSourcingDB](https://www.eventsourcingdb.io/) via the official `eventsourcingdb` SDK | MongoDB         |
+| Target                          | Slug              | Event store                                                                               | Everything else |
+|---------------------------------|-------------------|-------------------------------------------------------------------------------------------|-----------------|
+| `django-eventsourcing-postgres` | `python-postgres` | PostgreSQL: one `eventstore` table, hash-chained                                          | MongoDB         |
+| `django-eventsourcingdb`        | `python-esdb`     | [EventSourcingDB](https://www.eventsourcingdb.io/) via the official `eventsourcingdb` SDK | MongoDB         |
 
 Both serve the **same HTTP surface** (`POST /{context}/{command}`, `GET /{context}/{query}`,
 409 on rejected domain rules, `/health`, the 1003 `/_dev/*` dev contract), so a client can't tell
@@ -34,7 +34,7 @@ equivalent event-sourced app out**, in a different stack.
 | rust      | Rust                                                                     | [esdm-2-rust](https://github.com/r-sw-eet/esdm-2-rust)          |
 | opencqrs  | Java / Spring + [spec repo](https://github.com/r-sw-eet/esdm-extensions) | [esdm-2-opencqrs](https://github.com/r-sw-eet/esdm-2-opencqrs) |
 
-Version: v0.3.0 (the wave 3 family release: merged library example, one numbers contract, all contract checks green;
+Version: v0.3.1 (blueprint 0.3.1: every target slug names its store, `python-postgres` and `python-esdb`;
 the version lives in `src/esdm2python/__init__.py` and is stamped into every app's `modules.json`)
 
 Implements blueprint 0.3 ([esdm-extensions/blueprint](https://github.com/r-sw-eet/esdm-extensions/blob/main/blueprint/BLUEPRINT.md)).
@@ -48,7 +48,7 @@ Conformance benchmark: esdm-bench.
 Django app:
 
 ```sh
-python -m esdm2python.cli generate examples/todo   # default target -> examples/todo/generated/python/
+python -m esdm2python.cli generate examples/todo   # default target -> examples/todo/generated/python-postgres/
 python -m esdm2python.cli generate examples/todo --target django-eventsourcingdb
                                                    # -> examples/todo/generated/python-esdb/
 python -m esdm2python.cli targets                  # list adapter targets
@@ -174,9 +174,9 @@ Standalone codegen — depends on no sibling repo. Around it:
 
 ```sh
 pip install -e .                                   # PyYAML is the generator's only runtime dep
-python -m esdm2python.cli generate examples/todo   # -> examples/todo/generated/python/
+python -m esdm2python.cli generate examples/todo   # -> examples/todo/generated/python-postgres/
 
-cd examples/todo/generated/python
+cd examples/todo/generated/python-postgres
 docker compose up -d --build      # eventstore + readstore + api (:8080) + worker
 curl -s -XPOST localhost:8080/tasks/add-task -d '{"title":"Buy milk"}'
 curl -s localhost:8080/tasks/list-tasks
@@ -196,7 +196,7 @@ docker compose up -d --build      # eventstore + readstore + api (:8080) + worke
 The emitted app's own write-side lifecycle tests (in-memory, no database):
 
 ```sh
-cd examples/todo/generated/python
+cd examples/todo/generated/python-postgres
 pip install -r requirements.txt
 python -m pytest -q
 ```

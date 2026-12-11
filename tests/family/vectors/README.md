@@ -1,6 +1,6 @@
 # Shared vectors
 
-Inputs and expected results of the family's pure functions. All five generators run every file, so the same input gives
+Inputs and expected results of the family's pure functions. All seven generators run every file, so the same input gives
 the same result in every language.
 
 ## Format
