@@ -29,8 +29,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from conformance_rules import canonical, capture, compare, normalize, rows_of  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
-WS = REPO.parent
-EXT = Path(os.environ.get("C4_DIR") or WS / "esdm-extensions" / "conformance")
+SPEC = Path(os.environ.get("ESDM_EXTENSIONS") or subprocess.run([REPO / "scripts" / "spec-pin.sh"], capture_output=True, text=True).stdout.strip()
+            or REPO.parent / "esdm-extensions-pin" / "v0.3.1" / "esdm-extensions")
+# scenario models are relative to the spec folder's parent
+WS = SPEC.parent
+EXT = Path(os.environ.get("C4_DIR") or SPEC / "conformance")
 WORK = REPO / ".c4work"
 
 TARGETS = {

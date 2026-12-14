@@ -5,6 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 python="${PYTHON:-python3}"
+export ESDM_EXTENSIONS="$(scripts/spec-pin.sh)"
 args=()
 for arg in "$@"; do
     if [ "$arg" = --full ]; then export ESDM_TEST_TIER=full; else args+=("$arg"); fi

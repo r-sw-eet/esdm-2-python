@@ -18,6 +18,8 @@ from esdm2python.adapters.django import DjangoEventSourcingAdapter, DjangoEventS
 from esdm2python.external import env_names
 
 TESTS = Path(__file__).resolve().parent
+# The spec folder: ESDM_EXTENSIONS, else the copy pinned by scripts/spec-pin.sh.
+SPEC = Path(os.environ.get("ESDM_EXTENSIONS") or TESTS.parent.parent / "esdm-extensions-pin" / "v0.3.1" / "esdm-extensions")
 VECTORS = TESTS / "family" / "vectors"
 EXAMPLES = (TESTS / "family" / "examples", TESTS.parent / "examples")
 ESDB, POSTGRES = "python-esdb", "python-postgres"
@@ -26,6 +28,12 @@ ADAPTERS = {ESDB: DjangoEventSourcingDbAdapter, POSTGRES: DjangoEventSourcingAda
 FULL = os.environ.get("ESDM_TEST_TIER") == "full"
 # A body that hangs ends its test instead of the whole run.
 ASK_SECONDS = 120
+
+
+def spec() -> Path:
+    if not SPEC.is_dir():
+        raise RuntimeError(f"no spec folder at {SPEC}: run scripts/spec-pin.sh")
+    return SPEC
 
 
 def example_dir(target: Path, example: str, edits=()) -> Path:

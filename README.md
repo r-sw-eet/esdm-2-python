@@ -219,6 +219,9 @@ with the variables set, `scripts/test.sh` uses these stores. A test that proves 
 family's catalog (`../esdm-extensions/blueprint/tests.md`) has its ID in a comment above it, so
 `grep -rn "blueprint-test: <ID>" tests` finds it.
 
+The tests and the conformance scripts read the spec repo from `ESDM_EXTENSIONS`; unset, from a copy of
+`../esdm-extensions` at tag v0.3.1 that `scripts/spec-pin.sh` makes in `../esdm-extensions-pin/v0.3.1/` (`scripts/test.sh` runs it).
+
 `scripts/conformance_c4.py <app>` compares the answers by their JSON text, so `10.0` is not `10`.
 
 `scripts/conformance-full.sh [app ...]` (default todo, directory, search, library, external-systems) is the one entry

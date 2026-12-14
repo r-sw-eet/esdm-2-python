@@ -12,13 +12,13 @@ from pathlib import Path
 
 import pytest
 import yaml
-from family_app import BOTH, ESDB, POSTGRES, TESTS, example_dir, family_app, write_files
+from family_app import BOTH, ESDB, POSTGRES, TESTS, example_dir, family_app, SPEC, spec, write_files
 
 import esdm2python
 
 EXAMPLES = ["commerce", "courses", "directory", "external-systems", "factory", "library", "manufacturing", "orders", "search", "todo", "trials", "users"]
 ROOT = TESTS.parent
-FAMILY = ROOT.parent / "esdm-extensions"
+FAMILY = SPEC
 CLI_NAME = {ESDB: "django-eventsourcingdb", POSTGRES: "django-eventsourcing-postgres"}
 both = pytest.mark.parametrize("target", BOTH)
 
@@ -165,7 +165,7 @@ def test_files_of_the_last_generation_go(target, tmp_path):
 @both
 def test_modules_json_names_the_versions_of_the_generator_and_the_blueprint(target):
     given = json.loads(family_app("todo", target)["modules.json"])
-    catalog = json.loads((FAMILY / "blueprint" / "tests.json").read_text())
+    catalog = json.loads((spec() / "blueprint" / "tests.json").read_text())
     assert (given["generatorVersion"], given["blueprint"]) == (esdm2python.__version__, catalog["blueprint"])
     lines = {re.fullmatch(r"(\d+\.\d+)\.\d+", given[name])[1] for name in ("generatorVersion", "blueprint")}
     assert len(lines) == 1

@@ -9,14 +9,13 @@ import shutil
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 from urllib.parse import parse_qs
 
 import conformance_rules as c4
 import pytest
 import stores
 from fault_schedule import PURE_RUN, feed_event, schedule
-from family_app import ADAPTERS, BOTH, ESDB, FULL, POSTGRES, VECTORS, app_env, ask_app, ask_in, example_dir, family_app, ops_in, same, write_files
+from family_app import ADAPTERS, BOTH, ESDB, FULL, POSTGRES, VECTORS, app_env, ask_app, ask_in, example_dir, family_app, ops_in, same, SPEC, spec, write_files
 
 from esdm2python import boundaries, feel, mapping, queries
 from esdm2python.lifecycle import Lifecycle
@@ -125,12 +124,12 @@ def test_the_runner_has_a_function_for_every_vector_file_and_a_file_for_every_fu
     assert sorted(path.stem for path in VECTORS.glob("*.json")) == sorted(SHAPES)
 
 
-FAMILY = Path(__file__).resolve().parents[2] / "esdm-extensions"
+FAMILY = SPEC
 
 
-@pytest.mark.skipif(not (FAMILY / "blueprint" / "vectors").is_dir(), reason="the family repository is not beside this one")
 @pytest.mark.parametrize(("ours", "theirs"), [("vectors", "blueprint/vectors"), ("examples", "examples")])
 def test_the_copies_of_the_shared_files_are_byte_equal(ours, theirs):
+    spec()
     out = subprocess.run(["diff", "-r", VECTORS.parent / ours, FAMILY / theirs], capture_output=True, text=True).stdout
     # files only the family repository has (a README, an example no test uses) are no difference
     only = [f"Only in {FAMILY / theirs}: README.md", f"Only in {FAMILY / theirs}: 0001-state-machine",
